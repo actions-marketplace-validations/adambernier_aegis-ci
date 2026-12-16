@@ -35,6 +35,10 @@ impl Ecosystem {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Component {
     pub ecosystem: Ecosystem,
@@ -45,6 +49,15 @@ pub struct Component {
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<usize>,
+    /// True when the lockfile marks this component as development-only (e.g. npm `"dev": true`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dev: bool,
+    /// True when the lockfile marks this component as optional (e.g. npm `"optional": true`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub optional: bool,
+    /// Optional parent dependency chain for nested lockfile entries (e.g. `sharp` for `node_modules/sharp/node_modules/semver`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependency_path: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -223,20 +236,60 @@ fn dedup_and_sort(components: &mut Vec<Component>) {
             .cmp(&b.ecosystem)
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.version.cmp(&b.version))
+            .then_with(|| a.commit.cmp(&b.commit))
             .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.dev.cmp(&b.dev))
+            .then_with(|| a.optional.cmp(&b.optional))
             .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.dependency_path.cmp(&b.dependency_path))
     });
 
-    let mut seen = HashSet::new();
-    components.retain(|c| {
-        seen.insert((
-            c.ecosystem,
-            c.name.clone(),
-            c.version.clone(),
-            c.commit.clone(),
-            c.path.clone(),
-        ))
-    });
+    let mut merged: Vec<Component> = Vec::with_capacity(components.len());
+    let mut group_paths: Vec<String> = Vec::new();
+
+    for comp in components.drain(..) {
+        let same_as_last = merged.last().is_some_and(|last| {
+            last.ecosystem == comp.ecosystem
+                && last.name == comp.name
+                && last.version == comp.version
+                && last.commit == comp.commit
+                && last.path == comp.path
+        });
+
+        if same_as_last {
+            let last = merged.last_mut().expect("checked non-empty");
+            last.dev &= comp.dev;
+            last.optional &= comp.optional;
+            if let Some(dep_path) = comp.dependency_path
+                && !group_paths.contains(&dep_path)
+            {
+                group_paths.push(dep_path);
+            }
+        } else {
+            finalize_dependency_path(merged.last_mut(), &mut group_paths);
+            if let Some(dep_path) = &comp.dependency_path {
+                group_paths.push(dep_path.clone());
+            }
+            merged.push(comp);
+        }
+    }
+    finalize_dependency_path(merged.last_mut(), &mut group_paths);
+
+    *components = merged;
+}
+
+fn finalize_dependency_path(last: Option<&mut Component>, group_paths: &mut Vec<String>) {
+    if let Some(comp) = last
+        && comp.dependency_path.is_some()
+        && group_paths.len() > 1
+    {
+        comp.dependency_path = Some(format!(
+            "{} (+{} more)",
+            group_paths[0],
+            group_paths.len() - 1
+        ));
+    }
+    group_paths.clear();
 }
 
 fn file_name(rel_path: &str) -> &str {

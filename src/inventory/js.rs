@@ -31,6 +31,21 @@ pub fn parse_package_lock(rel_path: &str, content: &str) -> Result<Vec<Component
                 continue;
             };
             let line = key_lines.get(pkg_path).copied();
+            let dev_optional = meta
+                .get("devOptional")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let dev = dev_optional
+                || meta
+                    .get("dev")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+            let optional = dev_optional
+                || meta
+                    .get("optional")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+            let dependency_path = extract_node_modules_parent_path(pkg_path);
             components.push(Component {
                 ecosystem: Ecosystem::Npm,
                 name,
@@ -38,6 +53,9 @@ pub fn parse_package_lock(rel_path: &str, content: &str) -> Result<Vec<Component
                 commit: None,
                 path: rel_path.to_string(),
                 line,
+                dev,
+                optional,
+                dependency_path,
             });
         }
         return Ok(components);
@@ -46,7 +64,8 @@ pub fn parse_package_lock(rel_path: &str, content: &str) -> Result<Vec<Component
     // Fallback for npm lockfileVersion 1 (`dependencies` tree).
     if let Some(deps) = parsed.get("dependencies").and_then(JsonValue::as_object) {
         let key_lines = index_json_keys(content);
-        collect_v1_deps(rel_path, deps, &key_lines, &mut components);
+        let mut parents = Vec::new();
+        collect_v1_deps(rel_path, deps, &key_lines, &mut parents, &mut components);
     }
 
     Ok(components)
@@ -56,10 +75,24 @@ fn collect_v1_deps(
     rel_path: &str,
     deps: &serde_json::Map<String, JsonValue>,
     key_lines: &HashMap<String, usize>,
+    parents: &mut Vec<String>,
     out: &mut Vec<Component>,
 ) {
     for (name, meta) in deps {
         if let Some(version) = meta.get("version").and_then(JsonValue::as_str) {
+            let dev = meta
+                .get("dev")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let optional = meta
+                .get("optional")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let dependency_path = if parents.is_empty() {
+                None
+            } else {
+                Some(parents.join(" > "))
+            };
             out.push(Component {
                 ecosystem: Ecosystem::Npm,
                 name: name.clone(),
@@ -67,10 +100,15 @@ fn collect_v1_deps(
                 commit: None,
                 path: rel_path.to_string(),
                 line: key_lines.get(name).copied(),
+                dev,
+                optional,
+                dependency_path,
             });
         }
         if let Some(nested) = meta.get("dependencies").and_then(JsonValue::as_object) {
-            collect_v1_deps(rel_path, nested, key_lines, out);
+            parents.push(name.clone());
+            collect_v1_deps(rel_path, nested, key_lines, parents, out);
+            parents.pop();
         }
     }
 }
@@ -82,6 +120,19 @@ fn extract_node_modules_name(pkg_path: &str) -> Option<String> {
         None
     } else {
         Some(name.to_string())
+    }
+}
+
+fn extract_node_modules_parent_path(pkg_path: &str) -> Option<String> {
+    let trimmed = pkg_path.strip_prefix("node_modules/").unwrap_or(pkg_path);
+    let segments: Vec<&str> = trimmed
+        .split("/node_modules/")
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.len() <= 1 {
+        None
+    } else {
+        Some(segments[..segments.len() - 1].join(" > "))
     }
 }
 
@@ -104,13 +155,22 @@ pub fn parse_pnpm_lock(rel_path: &str, content: &str) -> Result<Vec<Component>, 
         else {
             continue;
         };
-        for (key_val, _entry) in map {
+        for (key_val, entry) in map {
             let Some(raw_key) = key_val.as_str() else {
                 continue;
             };
             let Some((name, version)) = parse_pnpm_package_key(raw_key) else {
                 continue;
             };
+            let entry_hash = entry.as_hash();
+            let dev = entry_hash
+                .and_then(|h| h.get(&Yaml::String("dev".to_string())))
+                .and_then(Yaml::as_bool)
+                .unwrap_or(false);
+            let optional = entry_hash
+                .and_then(|h| h.get(&Yaml::String("optional".to_string())))
+                .and_then(Yaml::as_bool)
+                .unwrap_or(false);
             components.push(Component {
                 ecosystem: Ecosystem::Npm,
                 name,
@@ -118,6 +178,9 @@ pub fn parse_pnpm_lock(rel_path: &str, content: &str) -> Result<Vec<Component>, 
                 commit: None,
                 path: rel_path.to_string(),
                 line: line_map.get(raw_key).copied(),
+                dev,
+                optional,
+                dependency_path: None,
             });
         }
     }
@@ -207,6 +270,9 @@ fn parse_yarn_v1(rel_path: &str, content: &str) -> Vec<Component> {
                     commit: None,
                     path: rel_path.to_string(),
                     line: current_line.take(),
+                    dev: false,
+                    optional: false,
+                    dependency_path: None,
                 });
             }
         }
@@ -254,6 +320,9 @@ fn parse_yarn_berry(rel_path: &str, content: &str) -> Result<Vec<Component>, Str
             commit: None,
             path: rel_path.to_string(),
             line: line_map.get(raw_key).copied(),
+            dev: false,
+            optional: false,
+            dependency_path: None,
         });
     }
 
@@ -319,20 +388,49 @@ mod tests {
   "packages": {
     "": { "name": "demo", "version": "1.0.0" },
     "node_modules/lodash": { "version": "4.17.20" },
-    "node_modules/@babel/core": { "version": "7.24.0" },
-    "node_modules/a/node_modules/semver": { "version": "7.5.4" },
+    "node_modules/@babel/core": { "version": "7.24.0", "dev": true },
+    "node_modules/sharp/node_modules/semver": { "version": "7.8.5", "optional": true },
+    "node_modules/@typescript-eslint/typescript-estree/node_modules/semver": { "version": "7.8.0", "dev": true },
+    "apps/ui/node_modules/a/node_modules/b": { "version": "1.2.3", "devOptional": true },
     "node_modules/local-pkg": { "version": "0.1.0", "link": true }
   }
 }"#;
         let comps = parse_package_lock("package-lock.json", raw).expect("parse ok");
-        let pairs: Vec<(&str, &str)> = comps
+        assert_eq!(comps.len(), 5);
+
+        let lodash = comps.iter().find(|c| c.name == "lodash").unwrap();
+        assert!(!lodash.dev);
+        assert!(!lodash.optional);
+        assert_eq!(lodash.dependency_path, None);
+
+        let babel = comps.iter().find(|c| c.name == "@babel/core").unwrap();
+        assert!(babel.dev);
+        assert!(!babel.optional);
+        assert_eq!(babel.dependency_path, None);
+
+        let sharp_semver = comps
             .iter()
-            .map(|c| (c.name.as_str(), c.version.as_str()))
-            .collect();
-        assert!(pairs.contains(&("lodash", "4.17.20")));
-        assert!(pairs.contains(&("@babel/core", "7.24.0")));
-        assert!(pairs.contains(&("semver", "7.5.4")));
-        assert_eq!(pairs.len(), 3);
+            .find(|c| c.name == "semver" && c.version == "7.8.5")
+            .unwrap();
+        assert!(!sharp_semver.dev);
+        assert!(sharp_semver.optional);
+        assert_eq!(sharp_semver.dependency_path.as_deref(), Some("sharp"));
+
+        let ts_semver = comps
+            .iter()
+            .find(|c| c.name == "semver" && c.version == "7.8.0")
+            .unwrap();
+        assert!(ts_semver.dev);
+        assert!(!ts_semver.optional);
+        assert_eq!(
+            ts_semver.dependency_path.as_deref(),
+            Some("@typescript-eslint/typescript-estree")
+        );
+
+        let workspace_b = comps.iter().find(|c| c.name == "b").unwrap();
+        assert!(workspace_b.dev);
+        assert!(workspace_b.optional);
+        assert_eq!(workspace_b.dependency_path.as_deref(), Some("apps/ui > a"));
     }
 
     #[test]

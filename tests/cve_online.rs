@@ -3,7 +3,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aegis_ci::checks::cve::{CveConfig, run_cve_scan};
+use aegis_ci::checks::cve::{CveConfig, RecentPromotion, run_cve_scan};
 use aegis_ci::finding::{Severity, Urgency};
 use aegis_ci::inventory::{Component, Ecosystem};
 use jiff::{SignedDuration, Timestamp};
@@ -135,6 +135,9 @@ async fn osv_hydration_and_cisa_kev_and_recent_enrichment() {
             commit: None,
             path: "package-lock.json".to_string(),
             line: Some(14),
+            dev: false,
+            optional: false,
+            dependency_path: None,
         },
         Component {
             ecosystem: Ecosystem::CratesIo,
@@ -143,6 +146,9 @@ async fn osv_hydration_and_cisa_kev_and_recent_enrichment() {
             commit: None,
             path: "Cargo.lock".to_string(),
             line: Some(42),
+            dev: false,
+            optional: false,
+            dependency_path: None,
         },
         Component {
             ecosystem: Ecosystem::PyPi,
@@ -151,6 +157,9 @@ async fn osv_hydration_and_cisa_kev_and_recent_enrichment() {
             commit: None,
             path: "requirements.txt".to_string(),
             line: Some(1),
+            dev: false,
+            optional: false,
+            dependency_path: None,
         },
     ];
 
@@ -184,15 +193,49 @@ async fn osv_hydration_and_cisa_kev_and_recent_enrichment() {
             .contains("2.4.1")
     );
     assert!(kev_finding.message.contains("CVE-2025-9999"));
+    assert!(
+        kev_finding
+            .message
+            .contains("[Severity elevated from HIGH to CRITICAL by CISA KEV]"),
+        "msg: {}",
+        kev_finding.message
+    );
+    assert_eq!(
+        kev_finding.details.as_ref().unwrap()["base_severity"],
+        json!("high")
+    );
+    assert_eq!(
+        kev_finding.details.as_ref().unwrap()["elevated_by"],
+        json!("kev")
+    );
 
     let recent_finding = res
         .findings
         .iter()
         .find(|f| f.rule_id == "cve/RUSTSEC-2026-0001")
         .expect("recent finding");
-    // Base CVSS 6.5 (Medium) is elevated to High because it is a RECENT 1-day
-    assert_eq!(recent_finding.severity, Severity::High);
+    // Explicitly scored CVSS 6.5 (Medium) retains Medium under default RecentPromotion::Unscored,
+    // while keeping the RECENT urgency tag and publish date in the message.
+    assert_eq!(recent_finding.severity, Severity::Medium);
     assert_eq!(recent_finding.urgency, vec![Urgency::Recent]);
+    assert!(
+        recent_finding.message.contains("[Published "),
+        "msg: {}",
+        recent_finding.message
+    );
+    assert!(
+        !recent_finding.message.contains("Severity elevated"),
+        "msg: {}",
+        recent_finding.message
+    );
+    assert_eq!(
+        recent_finding.details.as_ref().unwrap()["base_severity"],
+        json!("medium")
+    );
+    assert_eq!(
+        recent_finding.details.as_ref().unwrap()["elevated_by"],
+        json!(null)
+    );
     assert!(
         recent_finding
             .remediation
@@ -346,6 +389,9 @@ async fn deduplicates_mirror_advisories_avoids_downgrades_and_rates_unmaintained
             commit: None,
             path: "requirements.txt".to_string(),
             line: Some(150),
+            dev: false,
+            optional: false,
+            dependency_path: None,
         },
         Component {
             ecosystem: Ecosystem::Npm,
@@ -354,6 +400,9 @@ async fn deduplicates_mirror_advisories_avoids_downgrades_and_rates_unmaintained
             commit: None,
             path: "package-lock.json".to_string(),
             line: Some(2944),
+            dev: false,
+            optional: false,
+            dependency_path: None,
         },
         Component {
             ecosystem: Ecosystem::CratesIo,
@@ -362,6 +411,9 @@ async fn deduplicates_mirror_advisories_avoids_downgrades_and_rates_unmaintained
             commit: None,
             path: "Cargo.lock".to_string(),
             line: Some(493),
+            dev: false,
+            optional: false,
+            dependency_path: None,
         },
     ];
 
@@ -566,6 +618,9 @@ async fn elevates_osv_mal_advisories_to_critical_with_malware_urgency() {
             commit: None,
             path: "package-lock.json".to_string(),
             line: Some(42),
+            dev: false,
+            optional: false,
+            dependency_path: None,
         },
         Component {
             ecosystem: Ecosystem::PyPi,
@@ -574,6 +629,9 @@ async fn elevates_osv_mal_advisories_to_critical_with_malware_urgency() {
             commit: None,
             path: "requirements.txt".to_string(),
             line: Some(3),
+            dev: false,
+            optional: false,
+            dependency_path: None,
         },
     ];
 
@@ -712,6 +770,9 @@ async fn enriches_cves_with_first_epss_and_elevates_high_probability_findings() 
             commit: None,
             path: "package-lock.json".to_string(),
             line: Some(10),
+            dev: false,
+            optional: false,
+            dependency_path: None,
         },
         Component {
             ecosystem: Ecosystem::Npm,
@@ -720,6 +781,9 @@ async fn enriches_cves_with_first_epss_and_elevates_high_probability_findings() 
             commit: None,
             path: "package-lock.json".to_string(),
             line: Some(20),
+            dev: false,
+            optional: false,
+            dependency_path: None,
         },
     ];
 
@@ -729,6 +793,7 @@ async fn enriches_cves_with_first_epss_and_elevates_high_probability_findings() 
         first_epss_url: Some(format!("{base_url}/epss")),
         epss_threshold: 0.50,
         recent_days: 30,
+        recent_promotion: RecentPromotion::Unscored,
         timeout: Duration::from_secs(5),
         max_hydration_concurrency: 4,
     };
@@ -750,6 +815,17 @@ async fn enriches_cves_with_first_epss_and_elevates_high_probability_findings() 
         "msg: {}",
         hot.message
     );
+    assert!(
+        hot.message
+            .contains("[Severity elevated from MEDIUM to HIGH by EPSS]"),
+        "msg: {}",
+        hot.message
+    );
+    assert_eq!(
+        hot.details.as_ref().unwrap()["base_severity"],
+        json!("medium")
+    );
+    assert_eq!(hot.details.as_ref().unwrap()["elevated_by"], json!("epss"));
     assert_eq!(hot.details.as_ref().unwrap()["epss"], json!(0.784));
     assert_eq!(
         hot.details.as_ref().unwrap()["epss_percentile"],
@@ -764,6 +840,11 @@ async fn enriches_cves_with_first_epss_and_elevates_high_probability_findings() 
         .expect("cold finding");
     assert_eq!(cold.severity, Severity::Medium);
     assert!(cold.urgency.is_empty());
+    assert_eq!(
+        cold.details.as_ref().unwrap()["base_severity"],
+        json!("medium")
+    );
+    assert_eq!(cold.details.as_ref().unwrap()["elevated_by"], json!(null));
     assert_eq!(cold.details.as_ref().unwrap()["epss"], json!(0.015));
 
     // Graceful degradation when EPSS endpoint returns 503
@@ -779,5 +860,296 @@ async fn enriches_cves_with_first_epss_and_elevates_high_probability_findings() 
             .warnings
             .iter()
             .any(|w| w.contains("FIRST EPSS endpoint") && w.contains("HTTP 404"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recent_promotion_modes_and_lockfile_context_explanations() {
+    let recent_published = (Timestamp::now() - SignedDuration::from_hours(12)).to_string();
+
+    let base_url = spawn_mock_server(Arc::new(move |method, path| match (method, path) {
+        ("GET", "/kev.json") => (200, json!({ "vulnerabilities": [] }).to_string()),
+        ("POST", "/v1/querybatch") => (
+            200,
+            json!({
+                "results": [
+                    { "vulns": [{ "id": "GHSA-redos-medium" }] },
+                    { "vulns": [{ "id": "GHSA-zero-day-unscored" }] },
+                    { "vulns": [{ "id": "GHSA-already-high" }] }
+                ]
+            })
+            .to_string(),
+        ),
+        ("GET", "/v1/vulns/GHSA-redos-medium") => (
+            200,
+            json!({
+                "id": "GHSA-redos-medium",
+                "summary": "ReDoS in range parsing",
+                "aliases": ["CVE-2026-137201"],
+                "published": recent_published,
+                "database_specific": { "severity": "MODERATE" },
+                "affected": [{
+                    "package": { "ecosystem": "npm", "name": "semver" },
+                    "ranges": [{ "events": [{ "introduced": "7.0.0" }, { "fixed": "7.8.6" }] }]
+                }]
+            })
+            .to_string(),
+        ),
+        ("GET", "/v1/vulns/GHSA-zero-day-unscored") => (
+            200,
+            json!({
+                "id": "GHSA-zero-day-unscored",
+                "summary": "Freshly disclosed vulnerability awaiting CVSS score",
+                "published": recent_published
+            })
+            .to_string(),
+        ),
+        ("GET", "/v1/vulns/GHSA-already-high") => (
+            200,
+            json!({
+                "id": "GHSA-already-high",
+                "summary": "Remote code execution in template engine",
+                "published": recent_published,
+                "database_specific": { "severity": "HIGH" }
+            })
+            .to_string(),
+        ),
+        _ => (404, "{}".to_string()),
+    }))
+    .await;
+
+    let components = vec![
+        Component {
+            ecosystem: Ecosystem::Npm,
+            name: "semver".to_string(),
+            version: "7.8.5".to_string(),
+            commit: None,
+            path: "ui-service/package-lock.json".to_string(),
+            line: Some(6280),
+            dev: false,
+            optional: true,
+            dependency_path: Some("sharp".to_string()),
+        },
+        Component {
+            ecosystem: Ecosystem::Npm,
+            name: "unscored-pkg".to_string(),
+            version: "1.0.0".to_string(),
+            commit: None,
+            path: "ui-service/package-lock.json".to_string(),
+            line: Some(120),
+            dev: true,
+            optional: false,
+            dependency_path: None,
+        },
+        Component {
+            ecosystem: Ecosystem::Npm,
+            name: "high-pkg".to_string(),
+            version: "2.0.0".to_string(),
+            commit: None,
+            path: "ui-service/package-lock.json".to_string(),
+            line: Some(220),
+            dev: false,
+            optional: false,
+            dependency_path: None,
+        },
+    ];
+
+    // 1. Default mode (`unscored`): scored Medium stays Medium, unscored recent elevates to High,
+    //    scored High stays High without an elevation banner.
+    let unscored_cfg = CveConfig {
+        osv_base_url: base_url.clone(),
+        cisa_kev_url: format!("{base_url}/kev.json"),
+        first_epss_url: None,
+        recent_days: 30,
+        recent_promotion: RecentPromotion::Unscored,
+        timeout: Duration::from_secs(5),
+        ..CveConfig::default()
+    };
+    let unscored_res = run_cve_scan(&components, &unscored_cfg).await;
+    assert_eq!(unscored_res.findings.len(), 3);
+
+    let med = unscored_res
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "cve/GHSA-redos-medium")
+        .expect("medium finding");
+    assert_eq!(med.severity, Severity::Medium);
+    assert_eq!(med.urgency, vec![Urgency::Recent]);
+    assert!(
+        med.message.contains("version 7.8.5 (optional, via sharp)"),
+        "msg: {}",
+        med.message
+    );
+    assert!(med.message.contains("[Published "), "msg: {}", med.message);
+    assert!(
+        !med.message.contains("Severity elevated"),
+        "msg: {}",
+        med.message
+    );
+    assert_eq!(med.details.as_ref().unwrap()["optional"], json!(true));
+    assert_eq!(med.details.as_ref().unwrap()["dev"], json!(false));
+    assert_eq!(
+        med.details.as_ref().unwrap()["dependency_path"],
+        json!("sharp")
+    );
+    assert_eq!(
+        med.details.as_ref().unwrap()["base_severity"],
+        json!("medium")
+    );
+    assert_eq!(med.details.as_ref().unwrap()["elevated_by"], json!(null));
+
+    let unscored = unscored_res
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "cve/GHSA-zero-day-unscored")
+        .expect("unscored finding");
+    assert_eq!(unscored.severity, Severity::High);
+    assert_eq!(unscored.urgency, vec![Urgency::Recent]);
+    assert!(
+        unscored.message.contains("version 1.0.0 (dev)"),
+        "msg: {}",
+        unscored.message
+    );
+    assert!(
+        unscored
+            .message
+            .contains("[Severity elevated from unscored to HIGH by unscored recent CVE]"),
+        "msg: {}",
+        unscored.message
+    );
+    assert_eq!(
+        unscored.details.as_ref().unwrap()["base_severity"],
+        json!(null)
+    );
+    assert_eq!(
+        unscored.details.as_ref().unwrap()["elevated_by"],
+        json!("unscored-recent")
+    );
+
+    let already_high = unscored_res
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "cve/GHSA-already-high")
+        .expect("high finding");
+    assert_eq!(already_high.severity, Severity::High);
+    assert_eq!(already_high.urgency, vec![Urgency::Recent]);
+    assert!(
+        !already_high.message.contains("Severity elevated"),
+        "msg: {}",
+        already_high.message
+    );
+    assert_eq!(
+        already_high.details.as_ref().unwrap()["elevated_by"],
+        json!(null)
+    );
+
+    // 2. `all` mode promotes scored Medium -> High and records reason
+    let all_res = run_cve_scan(
+        &components,
+        &CveConfig {
+            recent_promotion: RecentPromotion::All,
+            ..unscored_cfg.clone()
+        },
+    )
+    .await;
+    let med_all = all_res
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "cve/GHSA-redos-medium")
+        .expect("medium finding under all");
+    assert_eq!(med_all.severity, Severity::High);
+    assert!(
+        med_all
+            .message
+            .contains("[Severity elevated from MEDIUM to HIGH by recent CVE]"),
+        "msg: {}",
+        med_all.message
+    );
+    assert_eq!(
+        med_all.details.as_ref().unwrap()["elevated_by"],
+        json!("recent")
+    );
+
+    // 3. `none` mode never promotes on recency alone (even unscored stays Medium)
+    let none_res = run_cve_scan(
+        &components,
+        &CveConfig {
+            recent_promotion: RecentPromotion::None,
+            ..unscored_cfg
+        },
+    )
+    .await;
+    let unscored_none = none_res
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "cve/GHSA-zero-day-unscored")
+        .expect("unscored finding under none");
+    assert_eq!(unscored_none.severity, Severity::Medium);
+    assert_eq!(unscored_none.urgency, vec![Urgency::Recent]);
+    assert_eq!(
+        unscored_none.details.as_ref().unwrap()["elevated_by"],
+        json!(null)
+    );
+
+    // 4. End-to-end CLI check: scored Medium recent CVE passes default `fail-on high`,
+    //    and fails when `--recent-promotion all` is passed.
+    let dir = TempDir::new().expect("tempdir");
+    fs::write(
+        dir.path().join("package-lock.json"),
+        r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "version": "1.0.0" },
+    "node_modules/sharp/node_modules/semver": { "version": "7.8.5", "optional": true }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let target1 = dir.path().to_path_buf();
+    let url1 = base_url.clone();
+    let default_cli = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_aegis-ci"))
+            .env("AEGIS_OSV_URL", &url1)
+            .env("AEGIS_KEV_URL", format!("{url1}/kev.json"))
+            .env("AEGIS_EPSS_URL", "off")
+            .args(["scan", "--format", "json"])
+            .arg(&target1)
+            .output()
+            .expect("run default scan")
+    })
+    .await
+    .expect("join");
+    assert_eq!(
+        default_cli.status.code(),
+        Some(0),
+        "scored Medium recent CVE should not fail default --fail-on high; stderr: {}",
+        String::from_utf8_lossy(&default_cli.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&default_cli.stdout).expect("valid json");
+    assert_eq!(parsed["findings"][0]["severity"], "medium");
+    assert_eq!(parsed["findings"][0]["details"]["dependency_path"], "sharp");
+    assert_eq!(parsed["findings"][0]["details"]["optional"], true);
+
+    let target2 = dir.path().to_path_buf();
+    let url2 = base_url;
+    let strict_cli = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_aegis-ci"))
+            .env("AEGIS_OSV_URL", &url2)
+            .env("AEGIS_KEV_URL", format!("{url2}/kev.json"))
+            .env("AEGIS_EPSS_URL", "off")
+            .args(["scan", "--recent-promotion", "all", "--format", "json"])
+            .arg(&target2)
+            .output()
+            .expect("run strict scan")
+    })
+    .await
+    .expect("join");
+    assert_eq!(strict_cli.status.code(), Some(1));
+    let parsed_strict: Value = serde_json::from_slice(&strict_cli.stdout).expect("valid json");
+    assert_eq!(parsed_strict["findings"][0]["severity"], "high");
+    assert_eq!(
+        parsed_strict["findings"][0]["details"]["elevated_by"],
+        "recent"
     );
 }

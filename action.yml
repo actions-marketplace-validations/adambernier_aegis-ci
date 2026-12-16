@@ -17,6 +17,10 @@ inputs:
     description: "Flag CVEs published within this many days as RECENT; defaults to .aegis.toml or 30"
     required: false
     default: ""
+  recent-promotion:
+    description: "Controls whether RECENT CVEs elevate severity to High (unscored|all|none); defaults to .aegis.toml or 'unscored'"
+    required: false
+    default: ""
   epss-threshold:
     description: "Flag CVEs with FIRST EPSS probability >= threshold (0.0..=1.0) as EPSS; defaults to .aegis.toml or 0.50"
     required: false
@@ -269,6 +273,7 @@ runs:
         SCAN_PATH: ${{ inputs.path }}
         FAIL_ON: ${{ inputs.fail-on }}
         RECENT_DAYS: ${{ inputs.recent-days }}
+        RECENT_PROMOTION: ${{ inputs.recent-promotion }}
         EPSS_THRESHOLD: ${{ inputs.epss-threshold }}
         NEW_PACKAGE_DAYS: ${{ inputs.new-package-days }}
         NEW_VERSION_HOURS: ${{ inputs.new-version-hours }}
@@ -379,6 +384,9 @@ runs:
         fi
         if [[ -n "${RECENT_DAYS}" ]]; then
           args+=(--recent-days "${RECENT_DAYS}")
+        fi
+        if [[ -n "${RECENT_PROMOTION}" ]]; then
+          args+=(--recent-promotion "${RECENT_PROMOTION}")
         fi
         if [[ -n "${EPSS_THRESHOLD}" ]]; then
           args+=(--epss-threshold "${EPSS_THRESHOLD}")

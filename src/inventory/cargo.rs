@@ -48,6 +48,9 @@ pub fn parse_cargo_lock(rel_path: &str, content: &str) -> Result<Vec<Component>,
             commit: None,
             path: rel_path.to_string(),
             line,
+            dev: false,
+            optional: false,
+            dependency_path: None,
         });
     }
 

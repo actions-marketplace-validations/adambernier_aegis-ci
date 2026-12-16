@@ -3,6 +3,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use clap::ValueEnum;
+use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -23,6 +25,30 @@ const OSV_BATCH_LIMIT: usize = 1000;
 const EPSS_BATCH_LIMIT: usize = 80;
 const DEFAULT_MAX_HYDRATION_CONCURRENCY: usize = 12;
 
+/// Controls whether `RECENT` advisories (published within `recent_days`) automatically
+/// elevate finding severity to `High`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum RecentPromotion {
+    /// Promote recent non-informational advisories to High only when they lack an explicit base severity score.
+    #[default]
+    Unscored,
+    /// Promote all recent non-informational advisories (including scored Low/Medium) to High.
+    All,
+    /// Never elevate severity based on recency alone (still applies the RECENT urgency badge).
+    None,
+}
+
+impl RecentPromotion {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unscored => "unscored",
+            Self::All => "all",
+            Self::None => "none",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CveConfig {
     pub osv_base_url: String,
@@ -30,6 +56,7 @@ pub struct CveConfig {
     pub first_epss_url: Option<String>,
     pub epss_threshold: f64,
     pub recent_days: u64,
+    pub recent_promotion: RecentPromotion,
     pub timeout: Duration,
     pub max_hydration_concurrency: usize,
 }
@@ -42,6 +69,7 @@ impl Default for CveConfig {
             first_epss_url: Some(DEFAULT_FIRST_EPSS_URL.to_string()),
             epss_threshold: DEFAULT_EPSS_THRESHOLD,
             recent_days: 30,
+            recent_promotion: RecentPromotion::default(),
             timeout: Duration::from_secs(10),
             max_hydration_concurrency: DEFAULT_MAX_HYDRATION_CONCURRENCY,
         }
@@ -493,6 +521,7 @@ pub async fn audit_components(
                     &epss,
                     now,
                     config.recent_days,
+                    config.recent_promotion,
                     config.epss_threshold,
                 ));
             }
@@ -695,6 +724,7 @@ fn build_merged_cve_finding(
     epss: &EpssCatalog,
     now: Timestamp,
     recent_days: u64,
+    recent_promotion: RecentPromotion,
     epss_threshold: f64,
 ) -> Finding {
     // Pick the best primary advisory ID: MAL-* malware advisories first, then highest base
@@ -818,14 +848,36 @@ fn build_merged_cve_finding(
         urgency.push(Urgency::Recent);
     }
 
-    let mut severity = if all_informational && max_base_severity.is_none() {
+    let base_severity = if all_informational && max_base_severity.is_none() {
         Severity::Low
     } else {
         max_base_severity.unwrap_or(Severity::Medium)
     };
-    if is_malware || kev_entry.is_some() {
+    let promote_for_recent = is_recent
+        && match recent_promotion {
+            RecentPromotion::All => true,
+            RecentPromotion::Unscored => max_base_severity.is_none(),
+            RecentPromotion::None => false,
+        };
+
+    let mut severity = base_severity;
+    let mut elevated_by: Option<&'static str> = None;
+    if is_malware {
         severity = Severity::Critical;
-    } else if (is_high_epss || is_recent) && severity < Severity::High {
+    } else if kev_entry.is_some() {
+        if severity < Severity::Critical {
+            elevated_by = Some("kev");
+        }
+        severity = Severity::Critical;
+    } else if is_high_epss && severity < Severity::High {
+        elevated_by = Some("epss");
+        severity = Severity::High;
+    } else if promote_for_recent && severity < Severity::High {
+        elevated_by = Some(if max_base_severity.is_none() {
+            "unscored-recent"
+        } else {
+            "recent"
+        });
         severity = Severity::High;
     }
 
@@ -862,11 +914,13 @@ fn build_merged_cve_finding(
         .filter(|s| !s.is_empty())
         .unwrap_or(default_summary);
 
+    let comp_context = format_component_context(comp);
     let mut message = format!(
-        "{} ({}) version {} is affected by {}: {}",
+        "{} ({}) version {}{} is affected by {}: {}",
         comp.name,
         comp.ecosystem.osv_name(),
         comp.version,
+        comp_context,
         display_id,
         summary
     );
@@ -892,6 +946,26 @@ fn build_merged_cve_finding(
             )),
             None => message.push_str(&format!(" [EPSS: {:.1}%]", e.epss * 100.0)),
         }
+    }
+    if is_recent && let Some(pub_dt) = earliest_published {
+        message.push_str(&format!(" [Published {}]", format_utc_date(pub_dt)));
+    }
+    if let Some(reason) = elevated_by {
+        let from_label = match max_base_severity {
+            Some(base) => base.label(),
+            None => "unscored",
+        };
+        let reason_label = match reason {
+            "kev" => "CISA KEV",
+            "epss" => "EPSS",
+            "unscored-recent" => "unscored recent CVE",
+            "recent" => "recent CVE",
+            other => other,
+        };
+        message.push_str(&format!(
+            " [Severity elevated from {from_label} to {} by {reason_label}]",
+            severity.label()
+        ));
     }
 
     let remediation = if is_malware {
@@ -949,6 +1023,11 @@ fn build_merged_cve_finding(
             "ecosystem": comp.ecosystem.osv_name(),
             "package": comp.name,
             "version": comp.version,
+            "dev": comp.dev,
+            "optional": comp.optional,
+            "dependency_path": comp.dependency_path,
+            "base_severity": max_base_severity.map(|s| s.as_str()),
+            "elevated_by": elevated_by,
             "published": earliest_published.map(|dt| dt.to_string()),
             "fixed_versions": fixed_versions,
             "recommended_fixed": recommended_fixed,
@@ -960,6 +1039,28 @@ fn build_merged_cve_finding(
             "epss_percentile": epss_entry.and_then(|e| e.percentile),
         })),
     }
+}
+
+fn format_component_context(comp: &Component) -> String {
+    let mut parts = Vec::new();
+    if comp.dev {
+        parts.push("dev".to_string());
+    }
+    if comp.optional {
+        parts.push("optional".to_string());
+    }
+    if let Some(dep_path) = comp.dependency_path.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(format!("via {dep_path}"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
+    }
+}
+
+fn format_utc_date(ts: Timestamp) -> String {
+    ts.to_zoned(TimeZone::UTC).date().to_string()
 }
 
 fn is_malware_advisory_id(id: &str) -> bool {

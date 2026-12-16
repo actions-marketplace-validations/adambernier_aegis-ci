@@ -1669,6 +1669,9 @@ mod tests {
             commit: None,
             path: "lockfile".to_string(),
             line: Some(1),
+            dev: false,
+            optional: false,
+            dependency_path: None,
         }
     }
 
