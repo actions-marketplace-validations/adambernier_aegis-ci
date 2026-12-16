@@ -749,6 +749,9 @@ mod tests {
                 commit: None,
                 path: "Cargo.lock".to_string(),
                 line: Some(10),
+                dev: false,
+                optional: false,
+                dependency_path: None,
             },
             Component {
                 ecosystem: Ecosystem::CratesIo,
@@ -757,6 +760,9 @@ mod tests {
                 commit: None,
                 path: "Cargo.lock".to_string(),
                 line: Some(20),
+                dev: false,
+                optional: false,
+                dependency_path: None,
             },
         ];
         let head = vec![
@@ -768,6 +774,9 @@ mod tests {
                 commit: None,
                 path: "Cargo.lock".to_string(),
                 line: Some(14),
+                dev: false,
+                optional: false,
+                dependency_path: None,
             },
             // Upgraded version -> included
             Component {
@@ -777,6 +786,9 @@ mod tests {
                 commit: None,
                 path: "Cargo.lock".to_string(),
                 line: Some(25),
+                dev: false,
+                optional: false,
+                dependency_path: None,
             },
             // Newly added crate -> included
             Component {
@@ -786,6 +798,9 @@ mod tests {
                 commit: None,
                 path: "Cargo.lock".to_string(),
                 line: Some(40),
+                dev: false,
+                optional: false,
+                dependency_path: None,
             },
         ];
 

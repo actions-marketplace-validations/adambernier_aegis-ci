@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::checks::cve::RecentPromotion;
 use crate::finding::{CheckKind, Finding, Severity, SuppressedFinding, Urgency};
 use crate::walk::matches_path_prefix;
 
@@ -402,6 +403,7 @@ impl Default for Policy {
 pub struct ScanPolicy {
     pub fail_on: Option<Severity>,
     pub recent_days: Option<u64>,
+    pub recent_promotion: Option<RecentPromotion>,
     pub epss_threshold: Option<f64>,
     pub new_package_days: Option<u64>,
     pub new_version_hours: Option<u64>,
@@ -1055,6 +1057,7 @@ version = 1
 [scan]
 fail_on = "medium"
 recent_days = 14
+recent_promotion = "all"
 timeout = 20
 offline = true
 strict_network = true
@@ -1075,6 +1078,7 @@ expires = "2027-01-15"
         let policy = Policy::from_str(raw, Path::new(".aegis.toml")).expect("valid policy");
         assert_eq!(policy.scan.fail_on, Some(Severity::Medium));
         assert_eq!(policy.scan.recent_days, Some(14));
+        assert_eq!(policy.scan.recent_promotion, Some(RecentPromotion::All));
         assert_eq!(policy.rules["actions/unpinned-tag"], RuleOverride::Low);
         assert_eq!(policy.rules["unicode/zero-width"], RuleOverride::Off);
         assert_eq!(policy.suppress.len(), 1);

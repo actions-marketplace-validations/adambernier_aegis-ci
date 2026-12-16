@@ -209,3 +209,60 @@ jobs:
     assert!(rules.contains(&("actions/pull-request-target-checkout", "critical")));
     assert!(rules.contains(&("actions/dangerous-permissions", "high")));
 }
+
+#[test]
+fn dedup_merges_npm_scope_and_nested_dependency_paths() {
+    let dir = TempDir::new().expect("tempdir");
+    fs::write(
+        dir.path().join("package-lock.json"),
+        r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "version": "1.0.0" },
+    "node_modules/@typescript-eslint/typescript-estree/node_modules/semver": {
+      "version": "7.8.0",
+      "dev": true
+    },
+    "node_modules/is-bun-module/node_modules/semver": {
+      "version": "7.8.0",
+      "dev": true
+    },
+    "node_modules/dev-parent/node_modules/shared-pkg": {
+      "version": "1.0.0",
+      "dev": true
+    },
+    "node_modules/runtime-parent/node_modules/shared-pkg": {
+      "version": "1.0.0"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let walked = walk_repo(dir.path(), &WalkOptions::default()).expect("walk ok");
+    let inv = extract_inventory(&walked.files);
+
+    // Two dev-only nested semver@7.8.0 copies collapse cleanly while preserving both parents
+    let semver = inv
+        .components
+        .iter()
+        .find(|c| c.name == "semver" && c.version == "7.8.0")
+        .expect("semver@7.8.0");
+    assert!(semver.dev);
+    assert_eq!(
+        semver.dependency_path.as_deref(),
+        Some("@typescript-eslint/typescript-estree (+1 more)")
+    );
+
+    // When a package version appears in both dev and runtime scopes, runtime wins (`dev: false`)
+    let shared = inv
+        .components
+        .iter()
+        .find(|c| c.name == "shared-pkg" && c.version == "1.0.0")
+        .expect("shared-pkg@1.0.0");
+    assert!(!shared.dev);
+    assert_eq!(
+        shared.dependency_path.as_deref(),
+        Some("runtime-parent (+1 more)")
+    );
+}

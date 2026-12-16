@@ -92,6 +92,9 @@ pub fn parse_workflow(rel_path: &str, content: &str) -> (Vec<Component>, Vec<Fin
             },
             path: rel_path.to_string(),
             line: Some(line_num),
+            dev: false,
+            optional: false,
+            dependency_path: None,
         });
 
         if !is_full_sha {

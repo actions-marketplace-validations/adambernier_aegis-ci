@@ -256,6 +256,7 @@ pub fn render_policy_toml(profile: &RepoProfile) -> String {
 [scan]
 fail_on = "high"
 recent_days = 30
+recent_promotion = "unscored"
 epss_threshold = 0.50
 new_package_days = 14
 new_version_hours = 48

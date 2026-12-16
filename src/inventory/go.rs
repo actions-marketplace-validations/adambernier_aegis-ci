@@ -96,6 +96,9 @@ pub fn parse_go_mod(rel_path: &str, content: &str) -> Vec<Component> {
             commit: None,
             path: rel_path.to_string(),
             line: Some(line_num),
+            dev: false,
+            optional: false,
+            dependency_path: None,
         });
     }
 
@@ -130,6 +133,9 @@ pub fn parse_go_sum(rel_path: &str, content: &str) -> Vec<Component> {
             commit: None,
             path: rel_path.to_string(),
             line: Some(idx + 1),
+            dev: false,
+            optional: false,
+            dependency_path: None,
         });
     }
 

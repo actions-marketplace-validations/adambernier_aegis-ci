@@ -56,6 +56,9 @@ pub fn parse_uv_lock(rel_path: &str, content: &str) -> Result<Vec<Component>, St
             commit: None,
             path: rel_path.to_string(),
             line,
+            dev: false,
+            optional: false,
+            dependency_path: None,
         });
     }
 
@@ -72,6 +75,12 @@ struct PoetryLock {
 struct PoetryPackage {
     name: String,
     version: String,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    groups: Vec<String>,
+    #[serde(default)]
+    optional: bool,
 }
 
 /// Parse a `poetry.lock` file.
@@ -84,6 +93,13 @@ pub fn parse_poetry_lock(rel_path: &str, content: &str) -> Result<Vec<Component>
         let line = line_index
             .get(&(pkg.name.clone(), pkg.version.clone()))
             .copied();
+        let dev = if !pkg.groups.is_empty() {
+            pkg.groups.iter().all(|g| g.eq_ignore_ascii_case("dev"))
+        } else {
+            pkg.category
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("dev"))
+        };
         components.push(Component {
             ecosystem: Ecosystem::PyPi,
             name: pkg.name,
@@ -91,6 +107,9 @@ pub fn parse_poetry_lock(rel_path: &str, content: &str) -> Result<Vec<Component>
             commit: None,
             path: rel_path.to_string(),
             line,
+            dev,
+            optional: pkg.optional,
+            dependency_path: None,
         });
     }
 
@@ -143,6 +162,9 @@ pub fn parse_requirements_txt(rel_path: &str, content: &str) -> Vec<Component> {
             commit: None,
             path: rel_path.to_string(),
             line: Some(line_num),
+            dev: false,
+            optional: false,
+            dependency_path: None,
         });
     }
 

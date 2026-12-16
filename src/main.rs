@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use aegis_ci::checks::cve::{
     CveConfig, DEFAULT_CISA_KEV_URL, DEFAULT_EPSS_THRESHOLD, DEFAULT_FIRST_EPSS_URL,
-    DEFAULT_OSV_BASE_URL, KevCatalog, audit_components, build_http_client, fetch_cisa_kev,
+    DEFAULT_OSV_BASE_URL, KevCatalog, RecentPromotion, audit_components, build_http_client,
+    fetch_cisa_kev,
 };
 use aegis_ci::checks::event::{load_event_json, scan_github_event, scan_text};
 use aegis_ci::checks::package_age::{
@@ -94,6 +95,10 @@ struct ScanArgs {
     #[arg(long)]
     recent_days: Option<u64>,
 
+    /// Controls whether RECENT CVEs elevate severity to High: unscored (default), all, or none
+    #[arg(long, value_enum)]
+    recent_promotion: Option<RecentPromotion>,
+
     /// Mark CVEs with FIRST EPSS probability >= threshold (0.0..=1.0) as EPSS (default: 0.50, or .aegis.toml)
     #[arg(long)]
     epss_threshold: Option<f64>,
@@ -168,6 +173,10 @@ struct DiffArgs {
     /// Mark CVEs published within this many days as RECENT (default: 30, or .aegis.toml)
     #[arg(long)]
     recent_days: Option<u64>,
+
+    /// Controls whether RECENT CVEs elevate severity to High: unscored (default), all, or none
+    #[arg(long, value_enum)]
+    recent_promotion: Option<RecentPromotion>,
 
     /// Mark CVEs with FIRST EPSS probability >= threshold (0.0..=1.0) as EPSS (default: 0.50, or .aegis.toml)
     #[arg(long)]
@@ -441,6 +450,10 @@ async fn run_scan(args: ScanArgs) -> ExitCode {
         .recent_days
         .or(policy.scan.recent_days)
         .unwrap_or(DEFAULT_RECENT_DAYS);
+    let recent_promotion = args
+        .recent_promotion
+        .or(policy.scan.recent_promotion)
+        .unwrap_or_default();
     let epss_threshold =
         match resolve_epss_threshold(args.epss_threshold, policy.scan.epss_threshold) {
             Ok(v) => v,
@@ -487,6 +500,7 @@ async fn run_scan(args: ScanArgs) -> ExitCode {
             first_epss_url: resolve_epss_url(),
             epss_threshold,
             recent_days,
+            recent_promotion,
             timeout: Duration::from_secs(timeout_secs),
             ..CveConfig::default()
         };
@@ -626,6 +640,10 @@ async fn run_diff(args: DiffArgs) -> ExitCode {
         .recent_days
         .or(policy.scan.recent_days)
         .unwrap_or(DEFAULT_RECENT_DAYS);
+    let recent_promotion = args
+        .recent_promotion
+        .or(policy.scan.recent_promotion)
+        .unwrap_or_default();
     let epss_threshold =
         match resolve_epss_threshold(args.epss_threshold, policy.scan.epss_threshold) {
             Ok(v) => v,
@@ -689,6 +707,7 @@ async fn run_diff(args: DiffArgs) -> ExitCode {
             first_epss_url: resolve_optional_url("AEGIS_EPSS_URL", DEFAULT_FIRST_EPSS_URL),
             epss_threshold,
             recent_days,
+            recent_promotion,
             timeout,
             ..CveConfig::default()
         };
@@ -981,6 +1000,7 @@ async fn run_baseline(args: BaselineArgs) -> ExitCode {
         .unwrap_or_default();
 
     let recent_days = policy.scan.recent_days.unwrap_or(DEFAULT_RECENT_DAYS);
+    let recent_promotion = policy.scan.recent_promotion.unwrap_or_default();
     let epss_threshold = match resolve_epss_threshold(None, policy.scan.epss_threshold) {
         Ok(v) => v,
         Err(msg) => {
@@ -1023,6 +1043,7 @@ async fn run_baseline(args: BaselineArgs) -> ExitCode {
             first_epss_url: resolve_epss_url(),
             epss_threshold,
             recent_days,
+            recent_promotion,
             timeout: Duration::from_secs(timeout_secs),
             ..CveConfig::default()
         };

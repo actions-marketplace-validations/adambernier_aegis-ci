@@ -69,7 +69,7 @@ See [SECURITY.md](./SECURITY.md) for our vulnerability reporting policy and scop
 | **PR & Issue Metadata Guard (`event`)** | Offline | Prompt-injection overrides, hidden HTML/Markdown review-hijack comments, zero-click Markdown image exfiltration, credential/base64 exfiltration, and hidden Unicode payloads across GitHub PR titles/bodies/branch names, issues, reviews, comments, discussions, or `--stdin`. |
 | **GitHub Actions Workflow Security** | Offline | Script injection (`${{ github.event.* }}` / `${{ github.head_ref }}` in `run:` or `actions/github-script`, `Critical`), `pull_request_target` PR-head checkouts ("Pwn Request", `Critical`), `permissions: write-all` or high-risk write scopes on untrusted triggers (`High`), and unpinned action refs (`Medium`/`High`). |
 | **Supply-Chain & Registry Guard** | Offline + Diff-Only Online | Risky install/build hooks in `package.json`, Rust `build.rs`, and Python `setup.py`; `.vscode/tasks.json` (`"runOn": "folderOpen"`) and `.devcontainer/devcontainer.json` payloads; `Dockerfile`/`Containerfile` security (`RUN curl \| sh`, plaintext `ADD http://`, unpinned `:latest`/untagged `FROM`, hardcoded `ENV`/`ARG` secrets); lockfile tampering (`--extra-index-url` in `requirements*.txt`, unexpected/HTTP hosts in `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `uv.lock`, and `poetry.lock`, insecure `http://`/`git://` sources in `Cargo.toml`/`Cargo.lock`); offline typosquatting detection against popular npm/PyPI/crates.io packages (`High`); plus diff-only registry metadata checks for brand-new packages (`< 14 days`, `Medium`), freshly published versions (`< 48 hours` cooldown, `Medium`), npm `0.0.1-security` takedown stubs (`Critical`/`MALWARE`), yanked PyPI/crates.io releases (`Medium`/`High`/`Critical`), npm Sigstore/OIDC provenance drops (`High`), and dangerous or newly introduced npm `preinstall`/`install`/`postinstall` hooks (`Medium`/`High`/`Critical`). |
-| **Recent & Exploited CVE / Malware Audit** | Online (skippable via `--offline`) | Known vulnerabilities and active supply-chain malware across Rust, JS/TS, Python, Go, and GitHub Actions workflows via OSV (`querybatch` + `/v1/vulns/{id}` hydration), elevating OpenSSF Malicious Packages (`MAL-*` -> **`MALWARE`**, `Critical`), **CISA KEV** (`KEV`, `Critical`), **FIRST EPSS** (`EPSS`, `High+` at `>= 50%` probability), and **`RECENT`** 1-day urgency tags (`High+`) plus earliest fixed versions. |
+| **Recent & Exploited CVE / Malware Audit** | Online (skippable via `--offline`) | Known vulnerabilities and active supply-chain malware across Rust, JS/TS, Python, Go, and GitHub Actions workflows via OSV (`querybatch` + `/v1/vulns/{id}` hydration), elevating OpenSSF Malicious Packages (`MAL-*` -> **`MALWARE`**, `Critical`), **CISA KEV** (`KEV`, `Critical`), and **FIRST EPSS** (`EPSS`, `High+` at `>= 50%` probability); tagging fresh disclosures as **`RECENT`** (promoting unscored recent advisories to `High` by default while preserving explicitly scored `Low`/`Medium` severities, configurable via `recent_promotion`); surfacing lockfile scope (`dev`/`optional`) and nested parent paths, inline severity-elevation reasons, and earliest fixed versions. |
 
 ### Supported Ecosystems & Configs
 - **Rust:** `Cargo.toml`, `Cargo.lock`, `build.rs`
@@ -125,7 +125,7 @@ Add `aegis-ci` to `.pre-commit-config.yaml` to block newly staged Unicode stegan
 ```yaml
 repos:
   - repo: https://github.com/adambernier/aegis-ci
-    rev: v0.7.1
+    rev: v0.8.0
     hooks:
       - id: aegis-ci-diff # Fast offline staged diff (use aegis-ci-diff-online for OSV/KEV/EPSS)
 ```
@@ -140,6 +140,7 @@ aegis-ci scan [PATH] \
   --summary-file "$GITHUB_STEP_SUMMARY" \
   --fail-on high \
   --recent-days 30 \
+  --recent-promotion unscored \
   --epss-threshold 0.50 \
   --timeout 10 \
   --offline \
@@ -189,6 +190,7 @@ version = 1
 [scan]
 fail_on = "high"
 recent_days = 30
+recent_promotion = "unscored"  # "unscored" (default) | "all" | "none"
 epss_threshold = 0.50
 new_package_days = 14
 new_version_hours = 48
@@ -223,7 +225,7 @@ By default (`scan-mode: auto`, `scan-event: auto`, `scan-repo: auto`):
 - On **`pull_request`**: runs **diff-only mode** (`aegis-ci diff --policy-from-base`) with zero legacy backlog noise **and** scans the PR title, body, and branch name for prompt injections / hidden Unicode.
 - On **`push` / `schedule`**: runs a full-repo `aegis-ci scan` to catch brand-new 1-day CVEs and CISA KEVs.
 - On **`issues` / `issue_comment` / `discussion`**: scans untrusted metadata automatically without needing `actions/checkout`.
-- When `fail-on`, `recent-days`, `epss-threshold`, `new-package-days`, `new-version-hours`, or `timeout` inputs are omitted, `action.yml` defers to `.aegis.toml` (falling back to built-in defaults).
+- When `fail-on`, `recent-days`, `recent-promotion`, `epss-threshold`, `new-package-days`, `new-version-hours`, or `timeout` inputs are omitted, `action.yml` defers to `.aegis.toml` (falling back to built-in defaults).
 
 ### Pull Request Gate + Daily 1-Day CVE Watchdog
 
@@ -248,7 +250,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0 # Recommended so PR diff mode has full merge-base history
-      - uses: adambernier/aegis-ci@v0.7.1
+      - uses: adambernier/aegis-ci@v0.8.0
         with:
           # Skip SARIF upload on public fork PRs where security-events: write is unavailable
           upload-sarif: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
@@ -272,7 +274,7 @@ jobs:
   guard-metadata:
     runs-on: ubuntu-latest
     steps:
-      - uses: adambernier/aegis-ci@v0.7.1
+      - uses: adambernier/aegis-ci@v0.8.0
         with:
           upload-sarif: false
 ```
