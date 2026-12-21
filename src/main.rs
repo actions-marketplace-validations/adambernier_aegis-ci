@@ -18,7 +18,9 @@ use aegis_ci::checks::package_age::{
 };
 use aegis_ci::checks::run_offline_checks;
 use aegis_ci::finding::{OutputFormat, ScanReport, Severity};
-use aegis_ci::git_diff::{load_base_policy, resolve_diff, run_local_diff_checks};
+use aegis_ci::git_diff::{
+    load_base_policy, load_policy_from_rev, resolve_diff, run_local_diff_checks,
+};
 use aegis_ci::hook::{HookAgent, HookConfig, evaluate_hook_payload};
 use aegis_ci::init::{InitOptions, hook_snippet, render_init_summary, run_init as execute_init};
 use aegis_ci::inventory::{extract_inventory, has_inventory_files};
@@ -265,9 +267,17 @@ struct EventArgs {
     #[arg(long, value_enum)]
     fail_on: Option<Severity>,
 
-    /// Path to a policy configuration file (defaults to ./.aegis.toml if present)
-    #[arg(long, conflicts_with = "no_config")]
+    /// Repository path used for .aegis.toml discovery or --policy-from-base
+    #[arg(long, default_value = ".")]
+    path: PathBuf,
+
+    /// Path to a policy configuration file (defaults to <PATH>/.aegis.toml if present)
+    #[arg(long, conflicts_with_all = ["no_config", "policy_from_base"])]
     config: Option<PathBuf>,
+
+    /// Load .aegis.toml from git revision <REV> instead of the working tree
+    #[arg(long, value_name = "REV", conflicts_with_all = ["no_config", "config"])]
+    policy_from_base: Option<String>,
 
     /// Ignore any .aegis.toml policy configuration file
     #[arg(long)]
@@ -812,17 +822,35 @@ async fn run_diff(args: DiffArgs) -> ExitCode {
 }
 
 fn run_event(args: EventArgs) -> ExitCode {
-    let loaded_policy = match load_policy(Path::new("."), args.config.as_deref(), args.no_config) {
-        Ok(loaded) => loaded,
-        Err(err) => {
-            eprintln!("aegis-ci error: {err}");
-            return ExitCode::from(EXIT_ERROR);
+    let (policy_opt, policy_warning): (Option<Policy>, Option<String>) = if args.no_config {
+        (None, None)
+    } else if let Some(base_rev) = args.policy_from_base.as_deref() {
+        match load_policy_from_rev(&args.path, base_rev) {
+            Ok(loaded) => {
+                let warning = loaded.worktree_differs.then(|| {
+                    let short_base = &loaded.base_sha[..loaded.base_sha.len().min(8)];
+                    format!(
+                        ".aegis.toml differs from base commit ({short_base}); enforcing event policy from base commit"
+                    )
+                });
+                (loaded.policy, warning)
+            }
+            Err(err) => {
+                eprintln!("aegis-ci error: {err}");
+                return ExitCode::from(EXIT_ERROR);
+            }
+        }
+    } else {
+        match load_policy(&args.path, args.config.as_deref(), false) {
+            Ok(loaded) => (loaded.map(|(_, p)| p), None),
+            Err(err) => {
+                eprintln!("aegis-ci error: {err}");
+                return ExitCode::from(EXIT_ERROR);
+            }
         }
     };
-    let policy = loaded_policy
-        .as_ref()
-        .map(|(_, p)| p.clone())
-        .unwrap_or_default();
+    let has_policy = policy_opt.is_some();
+    let policy = policy_opt.unwrap_or_default();
 
     let fail_on = args
         .fail_on
@@ -879,7 +907,11 @@ fn run_event(args: EventArgs) -> ExitCode {
         r
     };
 
-    if loaded_policy.is_some() {
+    if let Some(warning) = policy_warning {
+        report.warnings.push(warning);
+    }
+
+    if has_policy {
         apply_policy_to_report(&policy, &mut report, !args.no_suppressions);
     }
 
