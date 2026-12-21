@@ -381,7 +381,7 @@ fn scan_line_idn_homograph_hosts(
                 continue;
             }
             // Only flag 100%-confusable non-ASCII labels here (no ASCII letters) so
-            // mixed-letter labels like `pаypal` stay handled solely by token scanning.
+            // mixed-letter labels like `p\u{0430}ypal` stay handled solely by token scanning.
             let mut has_confusable = false;
             let mut ascii_equiv = String::with_capacity(label.len());
             let mut confusables = Vec::new();
@@ -820,7 +820,7 @@ mod tests {
         assert!(scan_content("README.md", "https://привет.com\n").is_empty());
         assert!(scan_content("README.md", "https://пример.рф\n").is_empty());
 
-        // Single-label mixed-script (`pаypal.com`) must NOT emit a duplicate finding
+        // Single-label mixed-script (`p\u{0430}ypal.com`) must NOT emit a duplicate finding
         let mixed_single = "https://p\u{0430}ypal.com\n";
         assert_eq!(scan_content("src/net.js", mixed_single).len(), 1);
     }
