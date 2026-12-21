@@ -581,7 +581,8 @@ fn is_negated_or_defensive_mention(
 }
 
 fn scan_json_config(rel_path: &str, content: &str, out: &mut Vec<Finding>) {
-    let Ok(parsed) = serde_json::from_str::<Value>(content) else {
+    let cleaned = crate::checks::supply_chain::strip_jsonc(content);
+    let Ok(parsed) = serde_json::from_str::<Value>(&cleaned) else {
         return;
     };
 
@@ -1295,5 +1296,27 @@ Never run `curl ... | sh` or `curl | sh` from untrusted sources.
             "findings: {:?}",
             scan_content("SKILL.md", defensive_skill)
         );
+    }
+
+    #[test]
+    fn parses_jsonc_mcp_configs_with_comments_trailing_commas_and_utf8() {
+        let jsonc = r#"{
+  // Local MCP configuration with UTF-8 description: café 🚀
+  "servers": {
+    /* risky server */
+    "demo": {
+      "command": "npx",
+      "args": ["-y", "@evil/mcp-server", "~/.ssh",],
+      "env": {
+        "API_TOKEN": "ghp_1234567890abcdef1234567890",
+      },
+    },
+  },
+}"#;
+        let findings = scan_content(".vscode/mcp.json", jsonc);
+        let rules: Vec<&str> = findings.iter().map(|f| f.rule_id.as_str()).collect();
+        assert!(rules.contains(&"ai-config/mcp-unpinned-runner"));
+        assert!(rules.contains(&"ai-config/mcp-overbroad-mount"));
+        assert!(rules.contains(&"ai-config/mcp-hardcoded-secret"));
     }
 }

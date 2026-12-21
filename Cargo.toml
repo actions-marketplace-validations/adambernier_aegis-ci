@@ -2,6 +2,7 @@
 name = "aegis-ci"
 version = "0.8.0"
 edition = "2024"
+rust-version = "1.85"
 license = "MIT"
 description = "Fast single-binary Rust security scanner defending open-source repositories against AI-era threats and 1-day CVEs"
 readme = "README.md"

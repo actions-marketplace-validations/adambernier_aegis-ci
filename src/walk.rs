@@ -53,6 +53,19 @@ pub struct WalkResult {
 }
 
 pub fn walk_repo(root: &Path, opts: &WalkOptions) -> Result<WalkResult, WalkError> {
+    walk_repo_filtered(root, opts, |_| true)
+}
+
+/// Walk `root` honoring `.gitignore` and `opts.excludes`, invoking `predicate` on each
+/// normalized relative path before opening or binary-sniffing the file.
+pub fn walk_repo_filtered<F>(
+    root: &Path,
+    opts: &WalkOptions,
+    predicate: F,
+) -> Result<WalkResult, WalkError>
+where
+    F: Fn(&str) -> bool,
+{
     if !root.exists() {
         return Err(WalkError::TargetNotFound(root.to_path_buf()));
     }
@@ -69,7 +82,9 @@ pub fn walk_repo(root: &Path, opts: &WalkOptions) -> Result<WalkResult, WalkErro
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| normalize_path(root));
-        inspect_file(root, rel, root_meta.len(), opts, &mut result);
+        if predicate(&rel) {
+            inspect_file(root, rel, root_meta.len(), opts, &mut result);
+        }
         return Ok(result);
     }
 
@@ -115,7 +130,7 @@ pub fn walk_repo(root: &Path, opts: &WalkOptions) -> Result<WalkResult, WalkErro
             .map(normalize_path)
             .unwrap_or_else(|_| normalize_path(path));
 
-        if is_excluded(&rel, &opts.excludes) {
+        if is_excluded(&rel, &opts.excludes) || !predicate(&rel) {
             continue;
         }
 

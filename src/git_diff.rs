@@ -6,7 +6,8 @@ use std::process::Command;
 use thiserror::Error;
 
 use crate::checks::package_age::normalize_package_name;
-use crate::checks::run_offline_checks_on_content;
+use crate::checks::run_offline_checks_on_content_raw;
+use crate::checks::supply_chain::consolidate_lockfile_registry_findings;
 use crate::finding::Finding;
 use crate::inventory::{Component, Ecosystem, extract_inventory_from_contents, is_inventory_path};
 use crate::policy::{DEFAULT_POLICY_FILENAME, Policy, PolicyError};
@@ -176,6 +177,14 @@ pub fn resolve_diff(
     ))
 }
 
+/// Result of loading `.aegis.toml` from a specific git revision.
+#[derive(Debug)]
+pub struct BasePolicyLoad {
+    pub policy: Option<Policy>,
+    pub base_sha: String,
+    pub worktree_differs: bool,
+}
+
 /// Load `.aegis.toml` from the resolved diff's `<base>` commit (returns `Ok(None)` if absent).
 pub fn load_base_policy(diff: &ResolvedDiff) -> Result<Option<Policy>, PolicyError> {
     let Some(bytes) = read_git_blob(&diff.repo_root, &diff.base_sha, DEFAULT_POLICY_FILENAME)
@@ -191,6 +200,48 @@ pub fn load_base_policy(diff: &ResolvedDiff) -> Result<Option<Policy>, PolicyErr
     let label = PathBuf::from(format!("{}:{DEFAULT_POLICY_FILENAME}", diff.base_sha));
     let policy = Policy::from_str(&raw, &label)?;
     Ok(Some(policy))
+}
+
+/// Load `.aegis.toml` from git revision `base_rev` inside `repo_path`, reporting whether
+/// the working-tree `.aegis.toml` differs from the base commit.
+pub fn load_policy_from_rev(
+    repo_path: &Path,
+    base_rev: &str,
+) -> Result<BasePolicyLoad, PolicyError> {
+    let err_label = PathBuf::from(format!("{base_rev}:{DEFAULT_POLICY_FILENAME}"));
+    let repo_root = git_repo_root(repo_path).map_err(|err| PolicyError::Invalid {
+        path: err_label.clone(),
+        message: err.to_string(),
+    })?;
+    let base_sha = git_rev_parse(&repo_root, base_rev).map_err(|err| PolicyError::Invalid {
+        path: err_label,
+        message: err.to_string(),
+    })?;
+
+    let base_bytes =
+        read_git_blob(&repo_root, &base_sha, DEFAULT_POLICY_FILENAME).map_err(|err| {
+            PolicyError::Invalid {
+                path: PathBuf::from(format!("{base_sha}:{DEFAULT_POLICY_FILENAME}")),
+                message: err.to_string(),
+            }
+        })?;
+    let worktree_bytes = fs::read(repo_root.join(DEFAULT_POLICY_FILENAME)).ok();
+    let worktree_differs = base_bytes != worktree_bytes;
+
+    let policy = match base_bytes {
+        Some(bytes) => {
+            let raw = String::from_utf8_lossy(&bytes);
+            let label = PathBuf::from(format!("{base_sha}:{DEFAULT_POLICY_FILENAME}"));
+            Some(Policy::from_str(&raw, &label)?)
+        }
+        None => None,
+    };
+
+    Ok(BasePolicyLoad {
+        policy,
+        base_sha,
+        worktree_differs,
+    })
 }
 
 /// Collect changed/added files for `diff` and run local offline + semantic inventory diffing.
@@ -263,16 +314,20 @@ pub fn run_local_diff_checks(
             .filter(|b| (b.len() as u64) <= DEFAULT_MAX_FILE_SIZE && !is_binary_slice(b))
             .map(|b| String::from_utf8_lossy(b));
 
-        // 1. Offline static checks (`unicode` + `ai_config`), diffed against `<base>` when modified.
-        let head_offline = run_offline_checks_on_content(&file.path, &head_text);
+        // 1. Offline static checks (`unicode` + `ai_config` + `supply_chain`), diffed against
+        //    `<base>` before consolidating lockfile registry findings so deletions never shift
+        //    counts and trigger false positives.
+        let head_offline = run_offline_checks_on_content_raw(&file.path, &head_text);
         let new_offline = match &base_text {
             Some(base_str) => {
-                let base_offline = run_offline_checks_on_content(&file.path, base_str);
+                let base_offline = run_offline_checks_on_content_raw(&file.path, base_str);
                 diff_findings(head_offline, base_offline)
             }
             None => head_offline,
         };
-        result.findings.extend(new_offline);
+        result
+            .findings
+            .extend(consolidate_lockfile_registry_findings(new_offline));
 
         // 2. Inventory & workflow checks, semantically diffed against `<base>`.
         if is_inventory_path(&file.path) {

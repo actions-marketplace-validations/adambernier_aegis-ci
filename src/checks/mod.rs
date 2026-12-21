@@ -23,7 +23,19 @@ pub fn run_offline_checks_on_content(rel_path: &str, content: &str) -> Vec<Findi
     findings
 }
 
-/// Run all offline static security detectors (`unicode` and `ai_config`) across walked files.
+pub(crate) fn run_offline_checks_on_content_raw(rel_path: &str, content: &str) -> Vec<Finding> {
+    let mut findings = unicode::scan_content(rel_path, content);
+    if ai_config::is_ai_config_path(rel_path) {
+        findings.extend(ai_config::scan_content(rel_path, content));
+    }
+    if supply_chain::classify_supply_chain_path(rel_path).is_some() {
+        findings.extend(supply_chain::scan_content_unconsolidated(rel_path, content));
+    }
+    findings
+}
+
+/// Run all offline static security detectors (`unicode`, `ai_config`, and `supply_chain`)
+/// across walked files.
 pub fn run_offline_checks(files: &[WalkedFile]) -> (Vec<Finding>, Vec<String>) {
     let mut findings = Vec::new();
     let mut warnings = Vec::new();

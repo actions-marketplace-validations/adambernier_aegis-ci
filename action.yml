@@ -455,6 +455,8 @@ runs:
       env:
         AEGIS_BIN: ${{ steps.install.outputs.bin }}
         SCAN_EVENT: ${{ inputs.scan-event }}
+        SCAN_PATH: ${{ inputs.path }}
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         FAIL_ON: ${{ inputs.fail-on }}
         CONFIG: ${{ inputs.config }}
         NO_CONFIG: ${{ inputs.no-config }}
@@ -501,6 +503,20 @@ runs:
         fi
         if [[ -n "${CONFIG}" ]]; then
           args+=(--config "${CONFIG}")
+        elif [[ "${NO_CONFIG}" != "true" && ( "${EVENT_NAME}" == "pull_request" || "${EVENT_NAME}" == "pull_request_target" ) && -n "${PR_BASE_SHA}" ]]; then
+          if "${AEGIS_BIN}" event --help 2>/dev/null | grep -q -- '--policy-from-base'; then
+            if [[ -e "${SCAN_PATH}" ]] && ! git -C "${SCAN_PATH}" cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              git -C "${SCAN_PATH}" fetch --no-tags --depth=1 origin "${PR_BASE_SHA}" 2>/dev/null || true
+            fi
+            if [[ -e "${SCAN_PATH}" ]] && git -C "${SCAN_PATH}" cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              args+=(--path "${SCAN_PATH}" --policy-from-base "${PR_BASE_SHA}")
+            else
+              echo "::warning::Base commit ${PR_BASE_SHA} unavailable; running event scan with --no-config so PR edits to .aegis.toml cannot suppress metadata checks."
+              args+=(--no-config)
+            fi
+          fi
+        elif [[ "${NO_CONFIG}" != "true" && -e "${SCAN_PATH}" ]]; then
+          args+=(--path "${SCAN_PATH}")
         fi
         if [[ "${NO_CONFIG}" == "true" ]]; then
           args+=(--no-config)

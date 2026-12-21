@@ -1137,3 +1137,144 @@ fn diff_catches_offline_typosquatting_on_newly_added_packages() {
     assert!(flagged.contains(&"crossenv"));
     assert!(flagged.contains(&"serdejson"));
 }
+
+#[test]
+fn diff_does_not_false_positive_when_removing_mirror_lockfile_dep_and_consolidates_additions() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    init_git_repo(root);
+
+    fs::write(
+        root.join("package-lock.json"),
+        r#"{
+  "name": "demo",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "demo" },
+    "node_modules/pkg-a": {
+      "version": "1.0.0",
+      "resolved": "https://mirror.evil.test/pkg-a/-/pkg-a-1.0.0.tgz"
+    },
+    "node_modules/pkg-b": {
+      "version": "1.0.0",
+      "resolved": "https://mirror.evil.test/pkg-b/-/pkg-b-1.0.0.tgz"
+    },
+    "node_modules/pkg-c": {
+      "version": "1.0.0",
+      "resolved": "https://mirror.evil.test/pkg-c/-/pkg-c-1.0.0.tgz"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    commit_all(root, "base with 3 mirror deps");
+
+    // 1. Removing 1 package from the existing mirror host must produce 0 findings.
+    git(root, &["checkout", "-b", "pr/remove-dep"]);
+    fs::write(
+        root.join("package-lock.json"),
+        r#"{
+  "name": "demo",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "demo" },
+    "node_modules/pkg-a": {
+      "version": "1.0.0",
+      "resolved": "https://mirror.evil.test/pkg-a/-/pkg-a-1.0.0.tgz"
+    },
+    "node_modules/pkg-b": {
+      "version": "1.0.0",
+      "resolved": "https://mirror.evil.test/pkg-b/-/pkg-b-1.0.0.tgz"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    commit_all(root, "remove pkg-c");
+
+    let remove_out = bin()
+        .args([
+            "diff",
+            "main...HEAD",
+            "--offline",
+            "--format",
+            "json",
+            "--path",
+        ])
+        .arg(root)
+        .output()
+        .expect("run diff remove");
+    assert_eq!(
+        remove_out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&remove_out.stdout),
+        String::from_utf8_lossy(&remove_out.stderr)
+    );
+    let remove_json: Value = serde_json::from_slice(&remove_out.stdout).expect("valid json");
+    assert!(remove_json["findings"].as_array().unwrap().is_empty());
+
+    // 2. Adding 2 new packages from the same host produces 1 consolidated finding with count == 2.
+    git(root, &["checkout", "main"]);
+    git(root, &["checkout", "-b", "pr/add-two-deps"]);
+    fs::write(
+        root.join("package-lock.json"),
+        r#"{
+  "name": "demo",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "demo" },
+    "node_modules/pkg-a": {
+      "version": "1.0.0",
+      "resolved": "https://mirror.evil.test/pkg-a/-/pkg-a-1.0.0.tgz"
+    },
+    "node_modules/pkg-b": {
+      "version": "1.0.0",
+      "resolved": "https://mirror.evil.test/pkg-b/-/pkg-b-1.0.0.tgz"
+    },
+    "node_modules/pkg-c": {
+      "version": "1.0.0",
+      "resolved": "https://mirror.evil.test/pkg-c/-/pkg-c-1.0.0.tgz"
+    },
+    "node_modules/pkg-d": {
+      "version": "1.0.0",
+      "resolved": "https://mirror.evil.test/pkg-d/-/pkg-d-1.0.0.tgz"
+    },
+    "node_modules/pkg-e": {
+      "version": "1.0.0",
+      "resolved": "https://mirror.evil.test/pkg-e/-/pkg-e-1.0.0.tgz"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    commit_all(root, "add pkg-d and pkg-e");
+
+    let add_out = bin()
+        .args([
+            "diff",
+            "main...HEAD",
+            "--offline",
+            "--format",
+            "json",
+            "--path",
+        ])
+        .arg(root)
+        .output()
+        .expect("run diff add");
+    assert_eq!(add_out.status.code(), Some(1));
+    let add_json: Value = serde_json::from_slice(&add_out.stdout).expect("valid json");
+    let findings = add_json["findings"].as_array().unwrap();
+    let reg_findings: Vec<&Value> = findings
+        .iter()
+        .filter(|f| f["rule_id"] == "supply-chain/lockfile-unexpected-registry")
+        .collect();
+    assert_eq!(reg_findings.len(), 1, "findings: {reg_findings:?}");
+    assert_eq!(reg_findings[0]["details"]["affected_count"], 2);
+    let samples = reg_findings[0]["details"]["sample_packages"]
+        .as_array()
+        .unwrap();
+    assert_eq!(samples.len(), 2);
+    assert!(samples.iter().any(|v| v == "pkg-d"));
+    assert!(samples.iter().any(|v| v == "pkg-e"));
+}

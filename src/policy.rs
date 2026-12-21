@@ -859,7 +859,7 @@ pub fn generate_baseline_toml(
             let primary_id = f
                 .details
                 .as_ref()
-                .and_then(|d| d.get("primary_id"))
+                .and_then(|d| d.get("id").or_else(|| d.get("primary_id")))
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .unwrap_or_else(|| f.rule_id.clone());
@@ -1326,5 +1326,35 @@ reason = "Confirmed false positive after manual audit"
                 .iter()
                 .any(|w| w.contains("suppressing MALWARE finding cve/MAL-2026-9001"))
         );
+    }
+
+    #[test]
+    fn generate_baseline_toml_uses_bare_cve_id_and_suppresses_finding() {
+        let finding = cve_finding(
+            "GHSA-abcd-efgh-ijkl",
+            "CVE-2026-4242",
+            "RUSTSEC-2026-0042",
+            "demo-crate",
+            "crates.io",
+            false,
+        );
+        let (toml, count, warnings) = generate_baseline_toml(
+            std::slice::from_ref(&finding),
+            "Baseline",
+            "2099-01-01",
+            true,
+        );
+        assert_eq!(count, 1);
+        assert!(warnings.is_empty());
+        assert!(
+            toml.contains("id = \"GHSA-abcd-efgh-ijkl\""),
+            "expected bare advisory ID in baseline TOML, got:\n{toml}"
+        );
+        assert!(!toml.contains("id = \"cve/"));
+
+        let policy = Policy::from_str(&toml, Path::new(".aegis.toml")).expect("valid baseline");
+        let outcome = policy.apply_with_date(vec![finding], date(2026, 12, 20), true);
+        assert!(outcome.active.is_empty());
+        assert_eq!(outcome.suppressed.len(), 1);
     }
 }
