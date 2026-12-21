@@ -102,7 +102,7 @@ inputs:
     required: false
     default: "auto"
   version:
-    description: "Release tag to download (e.g., v0.8.2, latest), 'auto' to match the action ref or pinned commit's Cargo.toml version, or 'source' to build via cargo"
+    description: "Release tag to download (e.g., v0.8.3, latest), 'auto' to match the action ref or pinned commit's Cargo.toml version, or 'source' to build via cargo"
     required: false
     default: "auto"
   verify-attestation:
@@ -516,7 +516,9 @@ runs:
             fi
           fi
         elif [[ "${NO_CONFIG}" != "true" && -e "${SCAN_PATH}" ]]; then
-          args+=(--path "${SCAN_PATH}")
+          if "${AEGIS_BIN}" event --help 2>/dev/null | grep -q -- '--path'; then
+            args+=(--path "${SCAN_PATH}")
+          fi
         fi
         if [[ "${NO_CONFIG}" == "true" ]]; then
           args+=(--no-config)

@@ -35,16 +35,25 @@ pub fn parse_go_mod(rel_path: &str, content: &str) -> Vec<Component> {
                 block = Block::None;
                 continue;
             }
-            match block {
-                Block::Require => {
-                    if let Some((module, ver)) = parse_require_entry(line) {
-                        requires.push((module, ver, line_num));
+            let (entry, closes_block) = match line.strip_suffix(')') {
+                Some(inner) => (inner.trim(), true),
+                None => (line, false),
+            };
+            if !entry.is_empty() {
+                match block {
+                    Block::Require => {
+                        if let Some((module, ver)) = parse_require_entry(entry) {
+                            requires.push((module, ver, line_num));
+                        }
                     }
+                    Block::Replace => {
+                        parse_replace_entry(entry, &mut replaces);
+                    }
+                    Block::None => {}
                 }
-                Block::Replace => {
-                    parse_replace_entry(line, &mut replaces);
-                }
-                Block::None => {}
+            }
+            if closes_block {
+                block = Block::None;
             }
             continue;
         }
@@ -53,8 +62,19 @@ pub fn parse_go_mod(rel_path: &str, content: &str) -> Vec<Component> {
             && (rest.is_empty() || rest.starts_with(char::is_whitespace) || rest.starts_with('('))
         {
             let rest = rest.trim();
-            if rest.starts_with('(') {
-                if !rest.contains(')') {
+            if let Some(after_open) = rest.strip_prefix('(') {
+                let after_open = after_open.trim();
+                if let Some(close_idx) = after_open.find(')') {
+                    let inner = after_open[..close_idx].trim();
+                    if let Some((module, ver)) = parse_require_entry(inner) {
+                        requires.push((module, ver, line_num));
+                    }
+                } else {
+                    if !after_open.is_empty()
+                        && let Some((module, ver)) = parse_require_entry(after_open)
+                    {
+                        requires.push((module, ver, line_num));
+                    }
                     block = Block::Require;
                 }
             } else if let Some((module, ver)) = parse_require_entry(rest) {
@@ -67,8 +87,17 @@ pub fn parse_go_mod(rel_path: &str, content: &str) -> Vec<Component> {
             && (rest.is_empty() || rest.starts_with(char::is_whitespace) || rest.starts_with('('))
         {
             let rest = rest.trim();
-            if rest.starts_with('(') {
-                if !rest.contains(')') {
+            if let Some(after_open) = rest.strip_prefix('(') {
+                let after_open = after_open.trim();
+                if let Some(close_idx) = after_open.find(')') {
+                    let inner = after_open[..close_idx].trim();
+                    if !inner.is_empty() {
+                        parse_replace_entry(inner, &mut replaces);
+                    }
+                } else {
+                    if !after_open.is_empty() {
+                        parse_replace_entry(after_open, &mut replaces);
+                    }
                     block = Block::Replace;
                 }
             } else {
@@ -245,5 +274,28 @@ golang.org/x/crypto v0.14.0/go.mod h1:def=
         assert_eq!(comps.len(), 2);
         assert_eq!(comps[0].name, "golang.org/x/crypto");
         assert_eq!(comps[0].version, "0.14.0");
+    }
+
+    #[test]
+    fn parses_single_line_parenthesized_require_and_replace() {
+        let gomod = r#"
+module example.com/app
+
+require ( example.com/foo v1.0.0 )
+require ( example.com/local v0.1.0 )
+require ( example.com/old v1.2.3 )
+
+replace ( example.com/local => ./local )
+replace ( example.com/old v1.2.3 => example.com/new v1.2.4 )
+"#;
+        let comps = parse_go_mod("go.mod", gomod);
+        let summary: Vec<(&str, &str)> = comps
+            .iter()
+            .map(|c| (c.name.as_str(), c.version.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![("example.com/foo", "1.0.0"), ("example.com/new", "1.2.4")]
+        );
     }
 }

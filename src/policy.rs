@@ -864,6 +864,29 @@ pub fn generate_baseline_toml(
                 .map(str::to_string)
                 .unwrap_or_else(|| f.rule_id.clone());
             (primary_id, None, pkg, eco)
+        } else if f.check == CheckKind::SupplyChain
+            && f.details
+                .as_ref()
+                .and_then(|d| d.get("affected_count"))
+                .and_then(Value::as_u64)
+                .is_none_or(|c| c <= 1)
+            && let Some(pkg) = f
+                .details
+                .as_ref()
+                .and_then(|d| d.get("package"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let eco = f
+                .details
+                .as_ref()
+                .and_then(|d| d.get("ecosystem"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            (f.rule_id.clone(), None, Some(pkg.to_string()), eco)
         } else {
             let normalized_path = f.path.trim_start_matches("./").replace('\\', "/");
             let p = if normalized_path.is_empty() {
@@ -1356,5 +1379,51 @@ reason = "Confirmed false positive after manual audit"
         let outcome = policy.apply_with_date(vec![finding], date(2026, 12, 20), true);
         assert!(outcome.active.is_empty());
         assert_eq!(outcome.suppressed.len(), 1);
+    }
+
+    #[test]
+    fn generate_baseline_toml_scopes_single_package_supply_chain_entries() {
+        let single = Finding {
+            rule_id: "supply-chain/lockfile-unexpected-registry".to_string(),
+            check: CheckKind::SupplyChain,
+            severity: Severity::High,
+            urgency: vec![],
+            title: "Unexpected host".to_string(),
+            message: "msg".to_string(),
+            path: "package-lock.json".to_string(),
+            line: Some(12),
+            column: None,
+            remediation: None,
+            details: Some(json!({
+                "ecosystem": "npm",
+                "package": "internal-pkg",
+            })),
+        };
+        let consolidated = Finding {
+            rule_id: "supply-chain/lockfile-unexpected-registry".to_string(),
+            check: CheckKind::SupplyChain,
+            severity: Severity::Medium,
+            urgency: vec![],
+            title: "Public mirror host".to_string(),
+            message: "msg".to_string(),
+            path: "pnpm-lock.yaml".to_string(),
+            line: Some(1),
+            column: None,
+            remediation: None,
+            details: Some(json!({
+                "ecosystem": "npm",
+                "package": "a",
+                "affected_count": 3,
+            })),
+        };
+
+        let (toml, count, warnings) =
+            generate_baseline_toml(&[single, consolidated], "Baseline", "2099-01-01", true);
+        assert_eq!(count, 2);
+        assert!(warnings.is_empty());
+        assert!(toml.contains("package = \"internal-pkg\""));
+        assert!(toml.contains("ecosystem = \"npm\""));
+        assert!(!toml.contains("path = \"package-lock.json\""));
+        assert!(toml.contains("path = \"pnpm-lock.yaml\""));
     }
 }

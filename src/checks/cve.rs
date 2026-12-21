@@ -6,13 +6,16 @@ use std::time::Duration;
 use clap::ValueEnum;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
-use reqwest::Client;
+use reqwest::{Client, Response};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::finding::{CheckKind, Finding, Severity, TOOL_NAME, TOOL_VERSION, Urgency};
+use crate::finding::{
+    CheckKind, Finding, Severity, TOOL_INFO_URI, TOOL_NAME, TOOL_VERSION, Urgency,
+};
 use crate::inventory::Component;
 
 pub const DEFAULT_OSV_BASE_URL: &str = "https://api.osv.dev";
@@ -24,6 +27,10 @@ pub const DEFAULT_EPSS_THRESHOLD: f64 = 0.50;
 const OSV_BATCH_LIMIT: usize = 1000;
 const EPSS_BATCH_LIMIT: usize = 80;
 const DEFAULT_MAX_HYDRATION_CONCURRENCY: usize = 12;
+const MAX_CISA_KEV_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_OSV_BATCH_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_OSV_VULN_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_EPSS_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 /// Controls whether `RECENT` advisories (published within `recent_days`) automatically
 /// elevate finding severity to `High`.
@@ -165,8 +172,68 @@ pub struct CveScanResult {
 pub fn build_http_client(timeout: Duration) -> Result<Client, reqwest::Error> {
     Client::builder()
         .timeout(timeout)
-        .user_agent(format!("{TOOL_NAME}/{TOOL_VERSION}"))
+        .user_agent(format!("{TOOL_NAME}/{TOOL_VERSION} (+{TOOL_INFO_URI})"))
         .build()
+}
+
+/// Returns true if `segment` is safe to interpolate into a URL path segment
+/// (non-empty, not `.` or `..`, and free of ASCII control characters).
+pub(crate) fn is_valid_path_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+/// Percent-encode any byte outside RFC 3986 unreserved characters (`A-Za-z0-9-._~`).
+pub(crate) fn encode_url_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for &b in segment.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(hex_upper(b >> 4));
+            out.push(hex_upper(b & 0x0f));
+        }
+    }
+    out
+}
+
+pub(crate) fn hex_upper(nibble: u8) -> char {
+    match nibble {
+        0..=9 => (b'0' + nibble) as char,
+        10..=15 => (b'A' + (nibble - 10)) as char,
+        _ => unreachable!(),
+    }
+}
+
+/// Read an HTTP response body into memory up to `max_bytes` and decode it as JSON.
+pub(crate) async fn read_json_bounded<T: DeserializeOwned>(
+    mut resp: Response,
+    max_bytes: usize,
+) -> Result<T, String> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(format!(
+            "response body ({len} bytes) exceeds {max_bytes}-byte limit"
+        ));
+    }
+
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("failed to read response body: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("response body exceeds {max_bytes}-byte limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    serde_json::from_slice::<T>(&buf).map_err(|e| e.to_string())
 }
 
 /// Fetch and parse the CISA Known Exploited Vulnerabilities (KEV) JSON catalog.
@@ -182,8 +249,7 @@ pub async fn fetch_cisa_kev(client: &Client, url: &str) -> Result<KevCatalog, St
         return Err(format!("CISA KEV endpoint returned HTTP {status}"));
     }
 
-    let feed: KevFeed = resp
-        .json()
+    let feed: KevFeed = read_json_bounded(resp, MAX_CISA_KEV_BODY_BYTES)
         .await
         .map_err(|e| format!("failed to decode CISA KEV catalog: {e}"))?;
 
@@ -412,7 +478,7 @@ pub async fn audit_components(
                     result.network_errors += 1;
                     continue;
                 }
-                match resp.json::<OsvBatchResponse>().await {
+                match read_json_bounded::<OsvBatchResponse>(resp, MAX_OSV_BATCH_BODY_BYTES).await {
                     Ok(batch) => {
                         let base_offset = chunk_idx * OSV_BATCH_LIMIT;
                         for (i, item) in batch.results.into_iter().enumerate() {
@@ -544,7 +610,11 @@ pub async fn fetch_first_epss(
     let sep = if base_url.contains('?') { '&' } else { '?' };
 
     for (chunk_idx, chunk) in list.chunks(EPSS_BATCH_LIMIT).enumerate() {
-        let query = chunk.join(",");
+        let query = chunk
+            .iter()
+            .map(|id| encode_url_path_segment(id))
+            .collect::<Vec<_>>()
+            .join(",");
         let url = format!("{base_url}{sep}cve={query}");
         match client.get(&url).send().await {
             Ok(resp) => {
@@ -557,7 +627,7 @@ pub async fn fetch_first_epss(
                     *network_errors += 1;
                     continue;
                 }
-                match resp.json::<EpssResponse>().await {
+                match read_json_bounded::<EpssResponse>(resp, MAX_EPSS_BODY_BYTES).await {
                     Ok(body) => {
                         for item in body.data {
                             let Some(score) = parse_json_f64(&item.epss) else {
@@ -620,7 +690,14 @@ async fn hydrate_vulns(
 
     for id in vuln_ids {
         let id_owned = id.clone();
-        let url = format!("{base}/v1/vulns/{id_owned}");
+        if !is_valid_path_segment(&id_owned) || id_owned.contains('/') || id_owned.contains('\\') {
+            warnings.push(format!(
+                "skipping OSV advisory hydration for invalid advisory ID {id_owned:?}"
+            ));
+            continue;
+        }
+        let encoded_id = encode_url_path_segment(&id_owned);
+        let url = format!("{base}/v1/vulns/{encoded_id}");
         let client_cloned = client.clone();
         let sem_cloned = Arc::clone(&sem);
 
@@ -634,7 +711,7 @@ async fn hydrate_vulns(
             if !status.is_success() {
                 return (id_owned, Err(format!("HTTP {status}")));
             }
-            match resp.json::<OsvVulnDetail>().await {
+            match read_json_bounded::<OsvVulnDetail>(resp, MAX_OSV_VULN_BODY_BYTES).await {
                 Ok(detail) => (id_owned, Ok(detail)),
                 Err(err) => (id_owned, Err(format!("decode failed: {err}"))),
             }
@@ -1242,9 +1319,17 @@ fn cvss_v3_base_score(vector: &str) -> Option<f64> {
         (impact + exploitability).min(10.0)
     };
 
-    // CVSS v3.1 Roundup(x): round up to 1 decimal place
-    let rounded = (raw * 10.0).ceil() / 10.0;
-    Some(rounded)
+    Some(cvss_v31_roundup(raw))
+}
+
+/// FIRST CVSS v3.1 integer-scaled `Roundup` to avoid IEEE-754 boundary misclassifications.
+fn cvss_v31_roundup(input: f64) -> f64 {
+    let int_input = (input * 100_000.0).round() as i64;
+    if int_input % 10_000 == 0 {
+        (int_input as f64) / 100_000.0
+    } else {
+        (((int_input / 10_000) + 1) as f64) / 10.0
+    }
 }
 
 fn extract_fixed_versions(detail: &OsvVulnDetail, comp: &Component) -> Vec<String> {
@@ -1394,5 +1479,25 @@ mod tests {
         // If all known fixes are older than installed, return None instead of recommending a downgrade
         let older_only = vec!["1.51.6".to_string()];
         assert_eq!(select_upgrade_version("1.53.1", &older_only), None);
+    }
+
+    #[test]
+    fn cvss_v31_roundup_handles_ieee754_boundaries() {
+        assert_eq!(cvss_v31_roundup(0.0), 0.0);
+        assert_eq!(cvss_v31_roundup(4.000_000_000_000_001), 4.0);
+        assert_eq!(cvss_v31_roundup(4.02), 4.1);
+        assert_eq!(cvss_v31_roundup(7.000_000_000_000_001), 7.0);
+        assert_eq!(cvss_v31_roundup(10.0), 10.0);
+    }
+
+    #[test]
+    fn encodes_and_validates_url_path_segments() {
+        assert!(is_valid_path_segment("GHSA-abcd-1234-efgh"));
+        assert!(!is_valid_path_segment(""));
+        assert!(!is_valid_path_segment("."));
+        assert!(!is_valid_path_segment(".."));
+        assert!(!is_valid_path_segment("CVE-2026-0001\r\n"));
+        assert_eq!(encode_url_path_segment("CVE-2026-0001"), "CVE-2026-0001");
+        assert_eq!(encode_url_path_segment("a/b?c#d e"), "a%2Fb%3Fc%23d%20e");
     }
 }

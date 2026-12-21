@@ -215,9 +215,10 @@ fn parse_single_inventory_entry(
             Ok(())
         }
         _ if is_workflow => {
-            let (comps, findings) = workflows::parse_workflow(rel, content);
+            let (comps, findings, warnings) = workflows::parse_workflow_with_warnings(rel, content);
             result.components.extend(comps);
             result.findings.extend(findings);
+            result.warnings.extend(warnings);
             Ok(())
         }
         _ => Ok(()),

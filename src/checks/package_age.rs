@@ -9,6 +9,9 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use crate::checks::cve::{
+    encode_url_path_segment, hex_upper, is_valid_path_segment, read_json_bounded,
+};
 use crate::finding::{CheckKind, Finding, Severity, Urgency};
 use crate::inventory::{Component, Ecosystem};
 
@@ -20,6 +23,7 @@ pub const DEFAULT_NEW_VERSION_HOURS: u64 = 48;
 
 const DEFAULT_MAX_CONCURRENCY: usize = 8;
 const DEFAULT_MAX_PACKAGES_PER_DIFF: usize = 60;
+const MAX_REGISTRY_BODY_BYTES: usize = 16 * 1024 * 1024;
 const NPM_INSTALL_HOOKS: &[&str] = &["preinstall", "install", "postinstall"];
 
 /// Curated list of widely used / frequently typosquatted npm packages.
@@ -1146,6 +1150,13 @@ async fn fetch_package_metadata_json(
     comp: &Component,
     config: &PackageAgeConfig,
 ) -> FetchOutcome {
+    if !is_valid_path_segment(&comp.name) {
+        return FetchOutcome::Error(format!(
+            "skipping registry metadata lookup for invalid package name {:?}",
+            comp.name
+        ));
+    }
+
     let (url, registry_label) = match comp.ecosystem {
         Ecosystem::Npm => {
             let Some(base) = config.npm_registry_url.as_deref() else {
@@ -1158,8 +1169,15 @@ async fn fetch_package_metadata_json(
             let Some(base) = config.pypi_url.as_deref() else {
                 return FetchOutcome::Skipped;
             };
+            if comp.name.contains('/') || comp.name.contains('\\') {
+                return FetchOutcome::Error(format!(
+                    "skipping PyPI metadata lookup for invalid package name {:?}",
+                    comp.name
+                ));
+            }
+            let encoded = encode_url_path_segment(&comp.name);
             (
-                format!("{}/pypi/{}/json", base.trim_end_matches('/'), comp.name),
+                format!("{}/pypi/{}/json", base.trim_end_matches('/'), encoded),
                 "PyPI",
             )
         }
@@ -1167,8 +1185,15 @@ async fn fetch_package_metadata_json(
             let Some(base) = config.crates_io_url.as_deref() else {
                 return FetchOutcome::Skipped;
             };
+            if comp.name.contains('/') || comp.name.contains('\\') {
+                return FetchOutcome::Error(format!(
+                    "skipping crates.io metadata lookup for invalid package name {:?}",
+                    comp.name
+                ));
+            }
+            let encoded = encode_url_path_segment(&comp.name);
             (
-                format!("{}/api/v1/crates/{}", base.trim_end_matches('/'), comp.name),
+                format!("{}/api/v1/crates/{}", base.trim_end_matches('/'), encoded),
                 "crates.io",
             )
         }
@@ -1202,7 +1227,7 @@ async fn fetch_package_metadata_json(
         ));
     }
 
-    match resp.json::<Value>().await {
+    match read_json_bounded::<Value>(resp, MAX_REGISTRY_BODY_BYTES).await {
         Ok(body) => FetchOutcome::Json(body, url),
         Err(err) => FetchOutcome::Error(format!(
             "failed to decode {registry_label} metadata for `{}`: {err}",
@@ -1212,7 +1237,17 @@ async fn fetch_package_metadata_json(
 }
 
 fn encode_npm_name(name: &str) -> String {
-    name.replace('/', "%2F")
+    let mut out = String::with_capacity(name.len());
+    for &b in name.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'@') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(hex_upper(b >> 4));
+            out.push(hex_upper(b & 0x0f));
+        }
+    }
+    out
 }
 
 fn extract_metadata(body: &Value, ecosystem: Ecosystem, version: &str) -> PackageMetadata {
@@ -1929,5 +1964,12 @@ mod tests {
                 "crates.io popular package {pkg} should not self-flag"
             );
         }
+    }
+
+    #[test]
+    fn encodes_npm_names_safely() {
+        assert_eq!(encode_npm_name("@scope/pkg"), "@scope%2Fpkg");
+        assert_eq!(encode_npm_name("lodash"), "lodash");
+        assert_eq!(encode_npm_name("a?b#c d%e"), "a%3Fb%23c%20d%25e");
     }
 }

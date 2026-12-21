@@ -1182,35 +1182,56 @@ async fn run_baseline(args: BaselineArgs) -> ExitCode {
             return ExitCode::from(EXIT_ERROR);
         }
 
-        if file_exists {
-            let mut f = match OpenOptions::new().append(true).open(&target_file) {
-                Ok(file) => file,
+        let merged = if file_exists {
+            let existing = match fs::read_to_string(&target_file) {
+                Ok(content) => content,
                 Err(err) => {
                     eprintln!(
-                        "aegis-ci error: failed to open {} for append: {err}",
+                        "aegis-ci error: failed to read existing {}: {err}",
                         target_file.display()
                     );
                     return ExitCode::from(EXIT_ERROR);
                 }
             };
-            if let Err(err) = f.write_all(snippet.as_bytes()) {
-                eprintln!(
-                    "aegis-ci error: failed to append baseline to {}: {err}",
-                    target_file.display()
-                );
-                return ExitCode::from(EXIT_ERROR);
+            if !existing.is_empty() && !existing.ends_with('\n') {
+                format!("{existing}\n{snippet}")
+            } else {
+                format!("{existing}{snippet}")
             }
-        } else if let Err(err) = fs::write(&target_file, &snippet) {
+        } else {
+            snippet
+        };
+
+        if let Err(err) = Policy::from_str(&merged, &target_file) {
             eprintln!(
-                "aegis-ci error: failed to write {}: {err}",
+                "aegis-ci error: generated policy {} failed validation: {err}",
                 target_file.display()
             );
             return ExitCode::from(EXIT_ERROR);
         }
 
-        if let Err(err) = Policy::load_file(&target_file) {
+        let parent = target_file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = target_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(DEFAULT_POLICY_FILENAME);
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+
+        if let Err(err) = fs::write(&tmp_path, merged.as_bytes()) {
+            let _ = fs::remove_file(&tmp_path);
             eprintln!(
-                "aegis-ci error: generated policy {} failed validation: {err}",
+                "aegis-ci error: failed to write temporary file {}: {err}",
+                tmp_path.display()
+            );
+            return ExitCode::from(EXIT_ERROR);
+        }
+        if let Err(err) = fs::rename(&tmp_path, &target_file) {
+            let _ = fs::remove_file(&tmp_path);
+            eprintln!(
+                "aegis-ci error: failed to replace {}: {err}",
                 target_file.display()
             );
             return ExitCode::from(EXIT_ERROR);

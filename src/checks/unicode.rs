@@ -17,6 +17,7 @@ pub fn scan_content(rel_path: &str, content: &str) -> Vec<Finding> {
         scan_line_variation_selectors(rel_path, line_num, &chars, &mut findings);
         scan_line_zero_width(rel_path, line_num, line_idx == 0, &chars, &mut findings);
         scan_line_mixed_script_homoglyphs(rel_path, line_num, &chars, &mut findings);
+        scan_line_idn_homograph_hosts(rel_path, line_num, line, &mut findings);
     }
 
     findings
@@ -315,6 +316,126 @@ fn scan_line_mixed_script_homoglyphs(
     }
 }
 
+fn scan_line_idn_homograph_hosts(
+    rel_path: &str,
+    line_num: usize,
+    line: &str,
+    out: &mut Vec<Finding>,
+) {
+    let mut search_from = 0usize;
+    while let Some(rel_pos) = line[search_from..].find("://") {
+        let sep_idx = search_from + rel_pos;
+        search_from = sep_idx + 3;
+
+        // Extract URL scheme preceding `://`
+        let scheme_start = line[..sep_idx]
+            .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '-' && c != '.')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let scheme = &line[scheme_start..sep_idx];
+        if !matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "http" | "https" | "git" | "ssh" | "ftp" | "ws" | "wss"
+        ) {
+            continue;
+        }
+
+        let auth_start = sep_idx + 3;
+        let auth_end = line[auth_start..]
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '/' | '?' | '#' | '"' | '\'' | '>' | ')' | ']' | ',')
+            })
+            .map(|i| auth_start + i)
+            .unwrap_or(line.len());
+        let authority = &line[auth_start..auth_end];
+        let (userinfo_len, host_and_port) = match authority.rfind('@') {
+            Some(at) => (at + 1, &authority[at + 1..]),
+            None => (0, authority),
+        };
+        if host_and_port.starts_with('[') {
+            // IPv6 literal
+            continue;
+        }
+        let host = host_and_port.split(':').next().unwrap_or(host_and_port);
+        let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
+        if labels.len() < 2 {
+            continue;
+        }
+
+        let has_ascii_latin_label = labels.iter().any(|l| {
+            !l.is_empty()
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && l.bytes().any(|b| b.is_ascii_alphabetic())
+        });
+        if !has_ascii_latin_label {
+            continue;
+        }
+
+        let host_byte_start = auth_start + userinfo_len;
+        let mut label_offset = 0usize;
+        for label in host.split('.') {
+            let cur_offset = label_offset;
+            label_offset += label.len() + 1;
+            if label.is_empty() {
+                continue;
+            }
+            // Only flag 100%-confusable non-ASCII labels here (no ASCII letters) so
+            // mixed-letter labels like `p\u{0430}ypal` stay handled solely by token scanning.
+            let mut has_confusable = false;
+            let mut ascii_equiv = String::with_capacity(label.len());
+            let mut confusables = Vec::new();
+            let mut all_confusable_or_neutral = true;
+
+            for ch in label.chars() {
+                if ch.is_ascii_digit() || ch == '-' {
+                    ascii_equiv.push(ch);
+                } else if let Some((script, eq)) = confusable_homoglyph(ch) {
+                    has_confusable = true;
+                    ascii_equiv.push(eq);
+                    confusables.push(format!("U+{:04X} ({script}, looks like '{eq}')", ch as u32));
+                } else {
+                    all_confusable_or_neutral = false;
+                    break;
+                }
+            }
+
+            if all_confusable_or_neutral && has_confusable {
+                let col = line[..host_byte_start + cur_offset].chars().count() + 1;
+                let preview: Vec<&str> = confusables.iter().take(4).map(String::as_str).collect();
+                out.push(Finding {
+                    rule_id: "unicode/mixed-script-homoglyph".to_string(),
+                    check: CheckKind::Unicode,
+                    severity: Severity::High,
+                    urgency: Vec::new(),
+                    title: "Mixed-script IDN homoglyph hostname detected".to_string(),
+                    message: format!(
+                        "Hostname {:?} combines ASCII Latin label(s) with visually confusable non-Latin label {:?} (looks like {:?}): {}",
+                        host,
+                        label,
+                        ascii_equiv,
+                        preview.join(", ")
+                    ),
+                    path: rel_path.to_string(),
+                    line: Some(line_num),
+                    column: Some(col),
+                    remediation: Some(
+                        "Replace confusable Cyrillic/Greek lookalike characters in the hostname with ASCII Latin characters or punycode if intentional."
+                            .to_string(),
+                    ),
+                    details: Some(json!({
+                        "host": host,
+                        "label": label,
+                        "ascii_lookalike": ascii_equiv,
+                        "confusables": confusables,
+                    })),
+                });
+                break;
+            }
+        }
+    }
+}
+
 fn confusable_homoglyph(ch: char) -> Option<(&'static str, char)> {
     match ch {
         // Cyrillic lowercase lookalikes
@@ -487,6 +608,8 @@ fn suspicious_invisible_name(ch: char) -> Option<&'static str> {
         '\u{200B}' => Some("ZERO WIDTH SPACE"),
         '\u{200C}' => Some("ZERO WIDTH NON-JOINER"),
         '\u{200D}' => Some("ZERO WIDTH JOINER"),
+        '\u{2028}' => Some("LINE SEPARATOR"),
+        '\u{2029}' => Some("PARAGRAPH SEPARATOR"),
         '\u{2060}' => Some("WORD JOINER"),
         '\u{2061}' => Some("FUNCTION APPLICATION"),
         '\u{2062}' => Some("INVISIBLE TIMES"),
@@ -669,5 +792,36 @@ mod tests {
         // ZWNJ between ASCII letters is still suspicious
         let ascii_zwnj = "let foo\u{200C}bar = 1;\n";
         assert_eq!(scan_content("src/lib.rs", ascii_zwnj).len(), 1);
+    }
+
+    #[test]
+    fn detects_js_line_separators_and_idn_homograph_hosts() {
+        let js_seps = "const a = 1;\u{2028}const b = 2;\u{2029}\n";
+        let sep_findings = scan_content("src/app.js", js_seps);
+        assert_eq!(sep_findings.len(), 1);
+        assert_eq!(sep_findings[0].rule_id, "unicode/zero-width");
+        assert!(sep_findings[0].message.contains("U+2028"));
+        assert!(sep_findings[0].message.contains("U+2029"));
+
+        // Full-label Cyrillic homograph next to ASCII TLD / subdomain
+        let spoof1 = "fetch(\"https://\u{0430}\u{0441}\u{0435}.com/api\")\n";
+        let f1 = scan_content("src/net.js", spoof1);
+        assert_eq!(f1.len(), 1, "findings: {f1:?}");
+        assert_eq!(f1[0].rule_id, "unicode/mixed-script-homoglyph");
+        assert_eq!(f1[0].severity, Severity::High);
+        assert_eq!(f1[0].details.as_ref().unwrap()["ascii_lookalike"], "ace");
+
+        let spoof2 = "https://api.\u{0430}\u{0441}\u{0435}.com/v1\n";
+        let f2 = scan_content("README.md", spoof2);
+        assert_eq!(f2.len(), 1, "findings: {f2:?}");
+        assert_eq!(f2[0].rule_id, "unicode/mixed-script-homoglyph");
+
+        // Non-confusable Cyrillic or pure non-ASCII domain -> 0 findings
+        assert!(scan_content("README.md", "https://привет.com\n").is_empty());
+        assert!(scan_content("README.md", "https://пример.рф\n").is_empty());
+
+        // Single-label mixed-script (`p\u{0430}ypal.com`) must NOT emit a duplicate finding
+        let mixed_single = "https://p\u{0430}ypal.com\n";
+        assert_eq!(scan_content("src/net.js", mixed_single).len(), 1);
     }
 }

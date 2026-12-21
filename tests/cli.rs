@@ -661,3 +661,56 @@ fn event_policy_from_base_prevents_pr_tampering_with_aegis_toml() {
         "expected base-policy warning in stderr, got: {stderr}"
     );
 }
+
+#[test]
+fn baseline_write_validates_in_memory_and_writes_atomically() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join(".github/workflows")).unwrap();
+    fs::write(
+        root.join(".github/workflows/ci.yml"),
+        "name: CI\non: push\njobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n",
+    )
+    .unwrap();
+
+    // 1. Existing invalid .aegis.toml (bad TOML syntax or bad version) must not be modified
+    let bad_policy = "version = 99\n# untouched sentinel\n";
+    let policy_path = root.join(".aegis.toml");
+    fs::write(&policy_path, bad_policy).unwrap();
+    let bad_out = bin()
+        .args([
+            "baseline",
+            root.to_str().unwrap(),
+            "--offline",
+            "--min-severity",
+            "medium",
+            "--write",
+        ])
+        .output()
+        .expect("run baseline on invalid policy");
+    assert_eq!(bad_out.status.code(), Some(2));
+    assert_eq!(fs::read_to_string(&policy_path).unwrap(), bad_policy);
+
+    // 2. Valid existing policy without trailing newline merges cleanly & atomically
+    fs::write(&policy_path, "version = 1\n[scan]\nfail_on = \"high\"").unwrap();
+    let ok_out = bin()
+        .args([
+            "baseline",
+            root.to_str().unwrap(),
+            "--offline",
+            "--min-severity",
+            "medium",
+            "--write",
+        ])
+        .output()
+        .expect("run baseline write");
+    assert_eq!(
+        ok_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let updated = fs::read_to_string(&policy_path).unwrap();
+    assert!(updated.contains("fail_on = \"high\"\n\n[[suppress]]"));
+    assert!(updated.contains("id = \"actions/unpinned-tag\""));
+}

@@ -27,6 +27,10 @@ pub enum GitDiffError {
     NotAGitRepo(PathBuf),
     #[error("git command `{command}` failed: {stderr}")]
     GitCommand { command: String, stderr: String },
+    #[error(
+        "invalid git ref '{0}': refs must not be empty, start with '-', or contain control characters"
+    )]
+    InvalidRef(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -661,12 +665,24 @@ fn git_repo_root(path: &Path) -> Result<PathBuf, GitDiffError> {
     Ok(PathBuf::from(text))
 }
 
+fn validate_git_ref(rev: &str) -> Result<(), GitDiffError> {
+    if rev.is_empty()
+        || rev.starts_with('-')
+        || rev.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+    {
+        return Err(GitDiffError::InvalidRef(rev.to_string()));
+    }
+    Ok(())
+}
+
 fn git_rev_parse(repo_root: &Path, rev: &str) -> Result<String, GitDiffError> {
+    validate_git_ref(rev)?;
     let raw = run_git_bytes(repo_root, &["rev-parse", "--verify", rev])?;
     Ok(String::from_utf8_lossy(&raw).trim().to_string())
 }
 
 fn git_rev_parse_optional(repo_root: &Path, rev: &str) -> Result<Option<String>, GitDiffError> {
+    validate_git_ref(rev)?;
     let out = Command::new("git")
         .arg("-C")
         .arg(repo_root)
@@ -687,6 +703,8 @@ fn git_merge_base(
     base_ref: &str,
     head_sha: &str,
 ) -> Result<Option<String>, GitDiffError> {
+    validate_git_ref(base_ref)?;
+    validate_git_ref(head_sha)?;
     let out = Command::new("git")
         .arg("-C")
         .arg(repo_root)
@@ -879,5 +897,32 @@ mod tests {
             .map(|c| (c.name.as_str(), c.version.as_str()))
             .collect();
         assert_eq!(names, vec![("tokio", "1.41.0"), ("openssl", "0.10.55")]);
+    }
+
+    #[test]
+    fn rejects_leading_dash_and_control_git_refs() {
+        for bad in ["--evil", "-q", "", "HEAD\n--all", "main\0"] {
+            assert!(
+                matches!(validate_git_ref(bad), Err(GitDiffError::InvalidRef(_))),
+                "expected InvalidRef for {bad:?}"
+            );
+        }
+        assert!(validate_git_ref("origin/main").is_ok());
+        assert!(validate_git_ref("HEAD~1").is_ok());
+        assert!(validate_git_ref("abc1234").is_ok());
+
+        let dir = Path::new(".");
+        assert!(matches!(
+            git_rev_parse(dir, "--evil"),
+            Err(GitDiffError::InvalidRef(_))
+        ));
+        assert!(matches!(
+            git_merge_base(dir, "-q", "HEAD"),
+            Err(GitDiffError::InvalidRef(_))
+        ));
+        assert!(matches!(
+            git_merge_base(dir, "HEAD", "--output=x"),
+            Err(GitDiffError::InvalidRef(_))
+        ));
     }
 }
