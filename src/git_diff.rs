@@ -314,13 +314,19 @@ pub fn run_local_diff_checks(
             .filter(|b| (b.len() as u64) <= DEFAULT_MAX_FILE_SIZE && !is_binary_slice(b))
             .map(|b| String::from_utf8_lossy(b));
 
+        let base_path = match &file.kind {
+            ChangeKind::Renamed { old_path } => old_path.as_str(),
+            _ => file.path.as_str(),
+        };
+
         // 1. Offline static checks (`unicode` + `ai_config` + `supply_chain`), diffed against
-        //    `<base>` before consolidating lockfile registry findings so deletions never shift
-        //    counts and trigger false positives.
+        //    `<base>` (using `old_path` on renames so moving an unscanned file into an AI config,
+        //    supply-chain file, or workflow cannot bypass diff mode) before consolidating lockfile
+        //    registry findings so deletions never shift counts and trigger false positives.
         let head_offline = run_offline_checks_on_content_raw(&file.path, &head_text);
         let new_offline = match &base_text {
             Some(base_str) => {
-                let base_offline = run_offline_checks_on_content_raw(&file.path, base_str);
+                let base_offline = run_offline_checks_on_content_raw(base_path, base_str);
                 diff_findings(head_offline, base_offline)
             }
             None => head_offline,
@@ -344,8 +350,16 @@ pub fn run_local_diff_checks(
                     .entry(go_mod_path.clone())
                     .or_insert_with(|| head_file_exists(diff, &go_mod_path))
                 {
-                    head_go_mods.insert(dir.clone());
+                    head_go_mods.insert(dir);
                 }
+            }
+            if file_name(base_path) == "go.sum" {
+                let dir = parent_dir(base_path);
+                let go_mod_path = if dir.is_empty() {
+                    "go.mod".to_string()
+                } else {
+                    format!("{dir}/go.mod")
+                };
                 if *base_go_mod_cache
                     .entry(go_mod_path.clone())
                     .or_insert_with(|| {
@@ -365,7 +379,7 @@ pub fn run_local_diff_checks(
 
             if let Some(base_str) = &base_text {
                 let base_inv =
-                    extract_inventory_from_contents(&[(&file.path, base_str)], &base_go_mods);
+                    extract_inventory_from_contents(&[(base_path, base_str)], &base_go_mods);
                 result
                     .findings
                     .extend(diff_findings(head_inv.findings, base_inv.findings));
