@@ -30,7 +30,7 @@ pub fn parse_cargo_lock(rel_path: &str, content: &str) -> Result<Vec<Component>,
         let Some(source) = pkg.source.as_deref() else {
             continue;
         };
-        if !source.starts_with("registry+") {
+        if !is_crates_io_source(source) {
             continue;
         }
 
@@ -55,6 +55,16 @@ pub fn parse_cargo_lock(rel_path: &str, content: &str) -> Result<Vec<Component>,
     }
 
     Ok(components)
+}
+
+fn is_crates_io_source(source: &str) -> bool {
+    let normalized = source.trim().trim_end_matches('/').to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "registry+https://github.com/rust-lang/crates.io-index"
+            | "registry+https://github.com/rust-lang/crates.io-index.git"
+            | "sparse+https://index.crates.io"
+    )
 }
 
 fn build_package_line_index(content: &str) -> HashMap<(String, String), Vec<usize>> {
@@ -122,5 +132,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         assert_eq!(comps[0].line, Some(9));
         assert_eq!(comps[1].name, "tokio");
         assert_eq!(comps[1].line, Some(14));
+    }
+
+    #[test]
+    fn skips_private_cargo_registry_sources_and_accepts_sparse_crates_io() {
+        let lock = r#"
+version = 4
+
+[[package]]
+name = "internal-crate"
+version = "0.1.0"
+source = "registry+https://internal.corp/crates-index"
+
+[[package]]
+name = "serde"
+version = "1.0.219"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "anyhow"
+version = "1.0.95"
+source = "sparse+https://index.crates.io/"
+"#;
+        let comps = parse_cargo_lock("Cargo.lock", lock).expect("parse ok");
+        let names: Vec<&str> = comps.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["serde", "anyhow"]);
     }
 }

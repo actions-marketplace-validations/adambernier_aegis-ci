@@ -516,7 +516,9 @@ runs:
             fi
           fi
         elif [[ "${NO_CONFIG}" != "true" && -e "${SCAN_PATH}" ]]; then
-          args+=(--path "${SCAN_PATH}")
+          if "${AEGIS_BIN}" event --help 2>/dev/null | grep -q -- '--path'; then
+            args+=(--path "${SCAN_PATH}")
+          fi
         fi
         if [[ "${NO_CONFIG}" == "true" ]]; then
           args+=(--no-config)

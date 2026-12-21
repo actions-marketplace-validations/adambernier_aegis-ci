@@ -47,6 +47,15 @@ impl Severity {
             Self::Low => "note",
         }
     }
+
+    pub const fn sarif_security_severity(self) -> &'static str {
+        match self {
+            Self::Critical => "9.5",
+            Self::High => "8.0",
+            Self::Medium => "5.5",
+            Self::Low => "2.5",
+        }
+    }
 }
 
 impl fmt::Display for Severity {
@@ -256,7 +265,7 @@ impl ScanReport {
                 || finding.path == "stdin"
                 || finding.path.starts_with("github:");
             if !is_virtual {
-                let normalized_file = finding.path.trim_start_matches("./").replace('\\', "/");
+                let normalized_file = normalize_artifact_uri(&finding.path);
                 props.push(format!("file={}", escape_github_property(&normalized_file)));
                 if let Some(line) = finding.line.filter(|&l| l > 0) {
                     props.push(format!("line={line}"));
@@ -451,32 +460,48 @@ impl ScanReport {
     }
 
     pub fn render_sarif(&self) -> Result<String, serde_json::Error> {
-        let mut rules_map: BTreeMap<&str, Value> = BTreeMap::new();
+        let mut rules_map: BTreeMap<&str, (Severity, Value)> = BTreeMap::new();
         for finding in self
             .findings
             .iter()
             .chain(self.suppressed.iter().map(|s| &s.finding))
         {
-            rules_map
-                .entry(finding.rule_id.as_str())
-                .or_insert_with(|| {
-                    json!({
-                        "id": finding.rule_id,
-                        "name": finding.title,
-                        "shortDescription": {
-                            "text": finding.title
-                        },
-                        "defaultConfiguration": {
-                            "level": finding.severity.sarif_level()
-                        },
-                        "properties": {
-                            "check": finding.check.as_str()
-                        }
-                    })
-                });
+            match rules_map.get_mut(finding.rule_id.as_str()) {
+                Some((existing_sev, rule_val)) => {
+                    if finding.severity > *existing_sev {
+                        *existing_sev = finding.severity;
+                        rule_val["defaultConfiguration"]["level"] =
+                            json!(finding.severity.sarif_level());
+                        rule_val["properties"]["security-severity"] =
+                            json!(finding.severity.sarif_security_severity());
+                    }
+                }
+                None => {
+                    rules_map.insert(
+                        finding.rule_id.as_str(),
+                        (
+                            finding.severity,
+                            json!({
+                                "id": finding.rule_id,
+                                "name": finding.title,
+                                "shortDescription": {
+                                    "text": finding.title
+                                },
+                                "defaultConfiguration": {
+                                    "level": finding.severity.sarif_level()
+                                },
+                                "properties": {
+                                    "check": finding.check.as_str(),
+                                    "security-severity": finding.severity.sarif_security_severity()
+                                }
+                            }),
+                        ),
+                    );
+                }
+            }
         }
 
-        let rules: Vec<Value> = rules_map.into_values().collect();
+        let rules: Vec<Value> = rules_map.into_values().map(|(_, v)| v).collect();
         let mut results: Vec<Value> = self
             .findings
             .iter()
@@ -513,7 +538,7 @@ impl ScanReport {
 fn finding_to_sarif_result(finding: &Finding, suppression: Option<&SuppressedFinding>) -> Value {
     let mut physical_location = json!({
         "artifactLocation": {
-            "uri": finding.path
+            "uri": normalize_artifact_uri(&finding.path)
         }
     });
 
@@ -532,6 +557,7 @@ fn finding_to_sarif_result(finding: &Finding, suppression: Option<&SuppressedFin
 
     let mut props = json!({
         "severity": finding.severity.as_str(),
+        "security-severity": finding.severity.sarif_security_severity(),
         "check": finding.check.as_str(),
     });
     if !finding.urgency.is_empty() {
@@ -569,6 +595,14 @@ fn finding_to_sarif_result(finding: &Finding, suppression: Option<&SuppressedFin
     }
 
     result
+}
+
+fn normalize_artifact_uri(path: &str) -> String {
+    let mut normalized = path.replace('\\', "/");
+    while let Some(rest) = normalized.strip_prefix("./") {
+        normalized = rest.to_string();
+    }
+    normalized
 }
 
 fn escape_github_data(s: &str) -> String {
@@ -812,5 +846,59 @@ mod tests {
         let md = populated.render_markdown_summary("aegis-ci PR Diff");
         assert!(md.contains("| Severity | Urgency | Rule | Location | Summary |"));
         assert!(md.contains("| **CRITICAL** | `MALWARE` | `cve/MAL-2026-0001` | `package-lock.json:12` | Sample finding |"));
+    }
+
+    #[test]
+    fn sarif_includes_security_severity_and_normalizes_artifact_uri() {
+        let mut report = ScanReport::new(".", 4);
+        report.findings.push(sample_finding(
+            "unicode/tag-block",
+            Severity::Critical,
+            vec![],
+            "./src\\main.rs",
+            Some(1),
+        ));
+        report.findings.push(sample_finding(
+            "actions/unpinned-branch",
+            Severity::High,
+            vec![],
+            ".github/workflows/ci.yml",
+            Some(2),
+        ));
+        report.findings.push(sample_finding(
+            "unicode/zero-width",
+            Severity::Medium,
+            vec![],
+            "README.md",
+            Some(3),
+        ));
+        report.findings.push(sample_finding(
+            "actions/unpinned-tag",
+            Severity::Low,
+            vec![],
+            "ci.yml",
+            Some(4),
+        ));
+
+        let raw = report.render_sarif().expect("sarif renders");
+        let parsed: Value = serde_json::from_str(&raw).expect("valid json");
+        let results = parsed["runs"][0]["results"].as_array().unwrap();
+        assert_eq!(
+            results[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+            "src/main.rs"
+        );
+        assert_eq!(results[0]["properties"]["security-severity"], "9.5");
+        assert_eq!(results[1]["properties"]["security-severity"], "8.0");
+        assert_eq!(results[2]["properties"]["security-severity"], "5.5");
+        assert_eq!(results[3]["properties"]["security-severity"], "2.5");
+
+        let rules = parsed["runs"][0]["tool"]["driver"]["rules"]
+            .as_array()
+            .unwrap();
+        let tag_rule = rules
+            .iter()
+            .find(|r| r["id"] == "unicode/tag-block")
+            .unwrap();
+        assert_eq!(tag_rule["properties"]["security-severity"], "9.5");
     }
 }

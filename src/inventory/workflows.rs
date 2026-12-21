@@ -42,9 +42,44 @@ const HIGH_RISK_UNTRUSTED_SCOPES: &[&str] = &[
 /// for unpinned refs, script injection (`${{ github.event.* }}` in `run:`/`github-script`),
 /// `pull_request_target` PR-head checkouts ("Pwn Request"), and dangerous permissions.
 pub fn parse_workflow(rel_path: &str, content: &str) -> (Vec<Component>, Vec<Finding>) {
+    let (components, findings, _warnings) = parse_workflow_with_warnings(rel_path, content);
+    (components, findings)
+}
+
+/// Same as [`parse_workflow`], also returning warnings (e.g., when workflow YAML fails to parse).
+pub fn parse_workflow_with_warnings(
+    rel_path: &str,
+    content: &str,
+) -> (Vec<Component>, Vec<Finding>, Vec<String>) {
     let mut components = Vec::new();
     let mut findings = Vec::new();
+    let mut warnings = Vec::new();
 
+    match YamlLoader::load_from_str(content) {
+        Ok(docs) => {
+            if let Some(doc) = docs.into_iter().next()
+                && let Some(root) = doc.as_hash()
+            {
+                scan_workflow_yaml(rel_path, content, root, &mut components, &mut findings);
+            }
+        }
+        Err(err) => {
+            warnings.push(format!(
+                "failed to parse workflow YAML {rel_path}: {err}; script-injection, pull_request_target, and permissions checks skipped"
+            ));
+            scan_uses_lines_fallback(rel_path, content, &mut components, &mut findings);
+        }
+    }
+
+    (components, findings, warnings)
+}
+
+fn scan_uses_lines_fallback(
+    rel_path: &str,
+    content: &str,
+    components: &mut Vec<Component>,
+    findings: &mut Vec<Finding>,
+) {
     for (idx, raw_line) in content.lines().enumerate() {
         let line_num = idx + 1;
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
@@ -52,111 +87,122 @@ pub fn parse_workflow(rel_path: &str, content: &str) -> (Vec<Component>, Vec<Fin
         if trimmed.starts_with('#') {
             continue;
         }
-
         let Some(caps) = USES_RE.captures(line) else {
             continue;
         };
-        let uses_ref = caps[1].trim();
-
-        // Ignore local relative actions (`./.github/actions/foo`) and Docker refs (`docker://...`)
-        if uses_ref.starts_with("./")
-            || uses_ref.starts_with("../")
-            || uses_ref.starts_with("docker://")
-        {
-            continue;
-        }
-
-        let Some((action_path, git_ref)) = uses_ref.rsplit_once('@') else {
-            continue;
-        };
-        if action_path.is_empty() || git_ref.is_empty() {
-            continue;
-        }
-
-        // Canonical GitHub repo is `owner/repo` (strip optional `/subpath` for OSV lookup).
-        let mut segments = action_path.split('/');
-        let (Some(owner), Some(repo)) = (segments.next(), segments.next()) else {
-            continue;
-        };
-        let canonical_repo = format!("{owner}/{repo}");
-
-        let is_full_sha = is_full_commit_sha(git_ref);
-        components.push(Component {
-            ecosystem: Ecosystem::GitHubActions,
-            name: canonical_repo.clone(),
-            version: git_ref.to_string(),
-            commit: if is_full_sha {
-                Some(git_ref.to_string())
-            } else {
-                None
-            },
-            path: rel_path.to_string(),
-            line: Some(line_num),
-            dev: false,
-            optional: false,
-            dependency_path: None,
-        });
-
-        if !is_full_sha {
-            if is_version_tag(git_ref) {
-                findings.push(Finding {
-                    rule_id: "actions/unpinned-tag".to_string(),
-                    check: CheckKind::Workflow,
-                    severity: Severity::Medium,
-                    urgency: Vec::new(),
-                    title: "GitHub Action pinned to mutable version tag".to_string(),
-                    message: format!(
-                        "Workflow references `{uses_ref}` using mutable tag `{git_ref}` instead of an immutable 40-character commit SHA."
-                    ),
-                    path: rel_path.to_string(),
-                    line: Some(line_num),
-                    column: None,
-                    remediation: Some(format!(
-                        "Pin `{action_path}` to a full 40-character commit SHA (e.g., `uses: {action_path}@<commit-sha> # {git_ref}`)."
-                    )),
-                    details: Some(json!({
-                        "action": canonical_repo,
-                        "uses": uses_ref,
-                        "ref": git_ref,
-                    })),
-                });
-            } else {
-                findings.push(Finding {
-                    rule_id: "actions/unpinned-branch".to_string(),
-                    check: CheckKind::Workflow,
-                    severity: Severity::High,
-                    urgency: Vec::new(),
-                    title: "GitHub Action pinned to floating branch or non-version ref".to_string(),
-                    message: format!(
-                        "Workflow references `{uses_ref}` using floating ref `{git_ref}`, allowing immediate upstream supply-chain takeover."
-                    ),
-                    path: rel_path.to_string(),
-                    line: Some(line_num),
-                    column: None,
-                    remediation: Some(format!(
-                        "Pin `{action_path}` to an immutable 40-character commit SHA instead of `{git_ref}`."
-                    )),
-                    details: Some(json!({
-                        "action": canonical_repo,
-                        "uses": uses_ref,
-                        "ref": git_ref,
-                    })),
-                });
-            }
-        }
+        record_uses_ref(
+            rel_path,
+            caps[1].trim(),
+            Some(line_num),
+            components,
+            findings,
+        );
     }
-
-    if let Ok(docs) = YamlLoader::load_from_str(content)
-        && let Some(doc) = docs.into_iter().next()
-        && let Some(root) = doc.as_hash()
-    {
-        scan_workflow_yaml(rel_path, content, root, &mut findings);
-    }
-
-    (components, findings)
 }
 
-fn scan_workflow_yaml(rel_path: &str, content: &str, root: &YamlHash, findings: &mut Vec<Finding>) {
+fn record_uses_ref(
+    rel_path: &str,
+    uses_ref: &str,
+    line_num: Option<usize>,
+    components: &mut Vec<Component>,
+    findings: &mut Vec<Finding>,
+) {
+    let uses_ref = uses_ref.trim();
+    // Ignore local relative actions (`./.github/actions/foo`) and Docker refs (`docker://...`)
+    if uses_ref.starts_with("./")
+        || uses_ref.starts_with("../")
+        || uses_ref.starts_with("docker://")
+    {
+        return;
+    }
+
+    let Some((action_path, git_ref)) = uses_ref.rsplit_once('@') else {
+        return;
+    };
+    if action_path.is_empty() || git_ref.is_empty() {
+        return;
+    }
+
+    // Canonical GitHub repo is `owner/repo` (strip optional `/subpath` for OSV lookup).
+    let mut segments = action_path.split('/');
+    let (Some(owner), Some(repo)) = (segments.next(), segments.next()) else {
+        return;
+    };
+    let canonical_repo = format!("{owner}/{repo}");
+
+    let is_full_sha = is_full_commit_sha(git_ref);
+    components.push(Component {
+        ecosystem: Ecosystem::GitHubActions,
+        name: canonical_repo.clone(),
+        version: git_ref.to_string(),
+        commit: if is_full_sha {
+            Some(git_ref.to_string())
+        } else {
+            None
+        },
+        path: rel_path.to_string(),
+        line: line_num,
+        dev: false,
+        optional: false,
+        dependency_path: None,
+    });
+
+    if !is_full_sha {
+        if is_version_tag(git_ref) {
+            findings.push(Finding {
+                rule_id: "actions/unpinned-tag".to_string(),
+                check: CheckKind::Workflow,
+                severity: Severity::Medium,
+                urgency: Vec::new(),
+                title: "GitHub Action pinned to mutable version tag".to_string(),
+                message: format!(
+                    "Workflow references `{uses_ref}` using mutable tag `{git_ref}` instead of an immutable 40-character commit SHA."
+                ),
+                path: rel_path.to_string(),
+                line: line_num,
+                column: None,
+                remediation: Some(format!(
+                    "Pin `{action_path}` to a full 40-character commit SHA (e.g., `uses: {action_path}@<commit-sha> # {git_ref}`)."
+                )),
+                details: Some(json!({
+                    "action": canonical_repo,
+                    "uses": uses_ref,
+                    "ref": git_ref,
+                })),
+            });
+        } else {
+            findings.push(Finding {
+                rule_id: "actions/unpinned-branch".to_string(),
+                check: CheckKind::Workflow,
+                severity: Severity::High,
+                urgency: Vec::new(),
+                title: "GitHub Action pinned to floating branch or non-version ref".to_string(),
+                message: format!(
+                    "Workflow references `{uses_ref}` using floating ref `{git_ref}`, allowing immediate upstream supply-chain takeover."
+                ),
+                path: rel_path.to_string(),
+                line: line_num,
+                column: None,
+                remediation: Some(format!(
+                    "Pin `{action_path}` to an immutable 40-character commit SHA instead of `{git_ref}`."
+                )),
+                details: Some(json!({
+                    "action": canonical_repo,
+                    "uses": uses_ref,
+                    "ref": git_ref,
+                })),
+            });
+        }
+    }
+}
+
+fn scan_workflow_yaml(
+    rel_path: &str,
+    content: &str,
+    root: &YamlHash,
+    components: &mut Vec<Component>,
+    findings: &mut Vec<Finding>,
+) {
     let triggers = extract_triggers(root);
     let has_pr_target = triggers.contains("pull_request_target");
     let untrusted_trigger = if has_pr_target {
@@ -174,21 +220,57 @@ fn scan_workflow_yaml(rel_path: &str, content: &str, root: &YamlHash, findings: 
             perms,
             "workflow",
             untrusted_trigger,
+            0,
             findings,
         );
     }
 
     let Some(jobs) = map_get_str(root, "jobs").and_then(Yaml::as_hash) else {
+        if let Some(steps) = map_get_str(root, "steps").and_then(Yaml::as_vec) {
+            let mut uses_search_after_line: usize = 0;
+            for step in steps {
+                if let Some(step_map) = step.as_hash()
+                    && let Some(uses) = map_get_str(step_map, "uses")
+                        .and_then(Yaml::as_str)
+                        .map(str::trim)
+                {
+                    let line = find_uses_line(content, uses, uses_search_after_line)
+                        .or_else(|| find_uses_line(content, uses, 0));
+                    if let Some(ln) = line {
+                        uses_search_after_line = ln.saturating_add(1);
+                    }
+                    record_uses_ref(rel_path, uses, line, components, findings);
+                }
+            }
+        }
         return;
     };
 
     let mut search_after_line: usize = 0;
+    let mut uses_search_after_line: usize = 0;
+    let mut job_search_after_line: usize = find_line_containing(content, "jobs:", 0)
+        .map(|l| l.saturating_add(1))
+        .unwrap_or(0);
 
     for (job_key, job_val) in jobs {
         let job_name = job_key.as_str().unwrap_or("unknown");
         let Some(job_map) = job_val.as_hash() else {
             continue;
         };
+
+        let job_line = find_job_line(content, job_name, job_search_after_line).unwrap_or(0);
+        if job_line > 0 {
+            job_search_after_line = job_line;
+        }
+
+        if let Some(job_uses) = map_get_str(job_map, "uses").and_then(Yaml::as_str) {
+            let line = find_uses_line(content, job_uses.trim(), uses_search_after_line)
+                .or_else(|| find_uses_line(content, job_uses.trim(), 0));
+            if let Some(ln) = line {
+                uses_search_after_line = ln.saturating_add(1);
+            }
+            record_uses_ref(rel_path, job_uses, line, components, findings);
+        }
 
         if let Some(perms) = map_get_str(job_map, "permissions") {
             check_permissions(
@@ -197,6 +279,7 @@ fn scan_workflow_yaml(rel_path: &str, content: &str, root: &YamlHash, findings: 
                 perms,
                 &format!("job `{job_name}`"),
                 untrusted_trigger,
+                job_line,
                 findings,
             );
         }
@@ -210,6 +293,19 @@ fn scan_workflow_yaml(rel_path: &str, content: &str, root: &YamlHash, findings: 
                 continue;
             };
 
+            let uses_str = map_get_str(step_map, "uses")
+                .and_then(Yaml::as_str)
+                .map(str::trim);
+
+            if let Some(uses) = uses_str {
+                let line = find_uses_line(content, uses, uses_search_after_line)
+                    .or_else(|| find_uses_line(content, uses, 0));
+                if let Some(ln) = line {
+                    uses_search_after_line = ln.saturating_add(1);
+                }
+                record_uses_ref(rel_path, uses, line, components, findings);
+            }
+
             // 1. Script injection in `run:` blocks
             if let Some(run_script) = map_get_str(step_map, "run").and_then(Yaml::as_str) {
                 scan_script_injection(
@@ -222,10 +318,6 @@ fn scan_workflow_yaml(rel_path: &str, content: &str, root: &YamlHash, findings: 
                     findings,
                 );
             }
-
-            let uses_str = map_get_str(step_map, "uses")
-                .and_then(Yaml::as_str)
-                .map(str::trim);
 
             // 2. Script injection in `actions/github-script` `with.script`
             if let Some(uses) = uses_str
@@ -383,12 +475,14 @@ fn check_permissions(
     perms: &Yaml,
     scope_label: &str,
     untrusted_trigger: Option<&str>,
+    search_after_line: usize,
     findings: &mut Vec<Finding>,
 ) {
     if let Some(perm_str) = perms.as_str()
         && perm_str.trim().eq_ignore_ascii_case("write-all")
     {
-        let line = find_line_containing(content, "write-all", 0);
+        let line = find_permissions_key_line(content, Some("write-all"), search_after_line)
+            .or_else(|| find_line_containing(content, "write-all", 0));
         findings.push(Finding {
             rule_id: "actions/dangerous-permissions".to_string(),
             check: CheckKind::Workflow,
@@ -437,8 +531,7 @@ fn check_permissions(
         if !risky.is_empty() {
             risky.sort();
             let first_key = risky[0].split(':').next().unwrap_or("permissions");
-            let line = find_line_containing(content, first_key, 0)
-                .or_else(|| find_line_containing(content, "permissions:", 0));
+            let line = find_permissions_key_line(content, Some(first_key), search_after_line);
             findings.push(Finding {
                 rule_id: "actions/dangerous-permissions".to_string(),
                 check: CheckKind::Workflow,
@@ -463,6 +556,96 @@ fn check_permissions(
             });
         }
     }
+}
+
+fn find_uses_line(content: &str, uses_ref: &str, after_line: usize) -> Option<usize> {
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_num = idx + 1;
+        if line_num < after_line {
+            continue;
+        }
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        if let Some(caps) = USES_RE.captures(line)
+            && caps[1].trim() == uses_ref
+        {
+            return Some(line_num);
+        }
+    }
+    None
+}
+
+fn find_job_line(content: &str, job_name: &str, after_line: usize) -> Option<usize> {
+    let target = format!("{job_name}:");
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_num = idx + 1;
+        if line_num < after_line {
+            continue;
+        }
+        let trimmed = raw_line.trim();
+        if trimmed == target || trimmed.starts_with(&format!("{target} ")) {
+            return Some(line_num);
+        }
+    }
+    None
+}
+
+fn find_permissions_key_line(
+    content: &str,
+    key_needle: Option<&str>,
+    after_line: usize,
+) -> Option<usize> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut perm_idx: Option<(usize, usize)> = None;
+    for (idx, raw_line) in lines.iter().enumerate() {
+        let line_num = idx + 1;
+        if line_num < after_line {
+            continue;
+        }
+        let trimmed = raw_line.trim_start();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("permissions")
+            && rest.trim_start().starts_with(':')
+        {
+            let indent = raw_line.len() - trimmed.len();
+            perm_idx = Some((idx, indent));
+            break;
+        }
+    }
+    let (start_idx, perm_indent) = perm_idx?;
+    let perm_line_num = start_idx + 1;
+    let Some(needle) = key_needle else {
+        return Some(perm_line_num);
+    };
+    let needle_lower = needle.to_ascii_lowercase();
+    if lines[start_idx]
+        .to_ascii_lowercase()
+        .contains(&needle_lower)
+    {
+        return Some(perm_line_num);
+    }
+
+    for (idx, raw_line) in lines.iter().enumerate().skip(start_idx + 1) {
+        let trimmed = raw_line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw_line.len() - trimmed.len();
+        if indent <= perm_indent {
+            break;
+        }
+        if let Some((k, _)) = trimmed.split_once(':')
+            && k.trim().eq_ignore_ascii_case(&needle_lower)
+        {
+            return Some(idx + 1);
+        }
+    }
+
+    Some(perm_line_num)
 }
 
 fn extract_triggers(root: &YamlHash) -> HashSet<String> {
@@ -701,5 +884,51 @@ jobs:
         assert_eq!(wa_findings.len(), 1);
         assert_eq!(wa_findings[0].rule_id, "actions/dangerous-permissions");
         assert_eq!(wa_findings[0].severity, Severity::High);
+    }
+
+    #[test]
+    fn extracts_uses_from_ast_skips_heredocs_and_warns_on_invalid_yaml() {
+        let with_heredoc = r#"
+name: Docs Check contents
+on:
+  pull_request_target:
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Print example workflow
+        run: |
+          cat <<'EOF' > example.yml
+          uses: foo/bar@main
+          EOF
+  deploy:
+    uses: org/repo/.github/workflows/deploy.yml@main
+"#;
+        let (comps, findings, warnings) =
+            parse_workflow_with_warnings(".github/workflows/heredoc.yml", with_heredoc);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        // Only the reusable job-level `uses:` should be extracted, NOT the heredoc line.
+        assert_eq!(comps.len(), 1, "components: {comps:?}");
+        assert_eq!(comps[0].name, "org/repo");
+        assert_eq!(comps[0].version, "main");
+        assert_eq!(comps[0].line, Some(17));
+
+        let perm = findings
+            .iter()
+            .find(|f| f.rule_id == "actions/dangerous-permissions")
+            .expect("expected permissions finding");
+        assert_eq!(
+            perm.line,
+            Some(9),
+            "should point at permissions block line 9, not line 2 name"
+        );
+
+        let broken = "name: broken\non: [push\njobs:\n  build:\n    steps:\n      - run: echo hi\n";
+        let (_c, _f, bad_warnings) =
+            parse_workflow_with_warnings(".github/workflows/broken.yml", broken);
+        assert_eq!(bad_warnings.len(), 1);
+        assert!(bad_warnings[0].contains("failed to parse workflow YAML"));
     }
 }

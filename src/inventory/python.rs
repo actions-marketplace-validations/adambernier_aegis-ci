@@ -42,7 +42,9 @@ pub fn parse_uv_lock(rel_path: &str, content: &str) -> Result<Vec<Component>, St
             continue;
         };
         if let Some(table) = pkg.source.as_ref().and_then(toml::Value::as_table)
-            && (table.contains_key("editable") || table.contains_key("virtual"))
+            && (table.contains_key("editable")
+                || table.contains_key("virtual")
+                || table.contains_key("directory"))
         {
             continue;
         }
@@ -138,7 +140,10 @@ pub fn parse_requirements_txt(rel_path: &str, content: &str) -> Vec<Component> {
             .unwrap_or(before_marker)
             .trim();
 
-        let Some((raw_name, raw_ver)) = req_part.split_once("==") else {
+        let Some((raw_name, raw_ver)) = req_part
+            .split_once("===")
+            .or_else(|| req_part.split_once("=="))
+        else {
             continue;
         };
 
@@ -151,7 +156,11 @@ pub fn parse_requirements_txt(rel_path: &str, content: &str) -> Vec<Component> {
             .unwrap_or("")
             .trim();
 
-        if name.is_empty() || version.is_empty() || version.contains('*') {
+        if name.is_empty()
+            || version.is_empty()
+            || version.contains('*')
+            || version.starts_with('=')
+        {
             continue;
         }
 
@@ -257,5 +266,33 @@ pytest>=8.0.0
         assert_eq!(comps[1].name, "urllib3");
         assert_eq!(comps[1].version, "2.2.2");
         assert_eq!(comps[1].line, Some(4));
+    }
+
+    #[test]
+    fn skips_uv_directory_deps_and_handles_arbitrary_equality_requirements() {
+        let uv = r#"
+version = 1
+
+[[package]]
+name = "local-lib"
+version = "0.2.0"
+source = { directory = "../local-lib" }
+
+[[package]]
+name = "httpx"
+version = "0.28.1"
+source = { registry = "https://pypi.org/simple" }
+"#;
+        let uv_comps = parse_uv_lock("uv.lock", uv).expect("uv ok");
+        assert_eq!(uv_comps.len(), 1);
+        assert_eq!(uv_comps[0].name, "httpx");
+
+        let reqs = "foo===1.2.3\nbar==2.0.0\n";
+        let req_comps = parse_requirements_txt("requirements.txt", reqs);
+        assert_eq!(req_comps.len(), 2);
+        assert_eq!(req_comps[0].name, "foo");
+        assert_eq!(req_comps[0].version, "1.2.3");
+        assert_eq!(req_comps[1].name, "bar");
+        assert_eq!(req_comps[1].version, "2.0.0");
     }
 }
