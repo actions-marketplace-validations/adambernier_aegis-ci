@@ -2,6 +2,7 @@ pub mod ai_config;
 pub mod cve;
 pub mod event;
 pub mod package_age;
+pub(crate) mod popular_packages;
 pub mod supply_chain;
 pub mod unicode;
 

@@ -289,3 +289,146 @@ fn session_start_warns_on_committed_cursor_hooks_and_cargo_config_exec() {
         "expected cargo-config-exec in {ctx}"
     );
 }
+
+#[test]
+fn hook_install_uninstall_doctor_and_pr2_guards_end_to_end() {
+    let dir = TempDir::new().expect("tempdir");
+    let cfg_path = dir.path().join("settings.json");
+    fs::write(
+        &cfg_path,
+        r#"{"theme":"dark","hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo keep-me"}]}]}}"#,
+    )
+    .unwrap();
+
+    // Install with --dry-run leaves disk untouched
+    let dry = Command::new(env!("CARGO_BIN_EXE_aegis-ci"))
+        .args([
+            "hook",
+            "install",
+            "claude",
+            "--path",
+            cfg_path.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .expect("run hook install --dry-run");
+    assert_eq!(dry.status.code(), Some(0));
+    assert!(!dir.path().join("settings.json.bak").exists());
+
+    // Real install creates .bak backup and preserves existing user hook
+    let inst = Command::new(env!("CARGO_BIN_EXE_aegis-ci"))
+        .args([
+            "hook",
+            "install",
+            "claude",
+            "--path",
+            cfg_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run hook install");
+    assert_eq!(inst.status.code(), Some(0));
+    assert!(dir.path().join("settings.json.bak").exists());
+
+    // Doctor checks installed hooks + smoke checks
+    let doc = Command::new(env!("CARGO_BIN_EXE_aegis-ci"))
+        .args([
+            "hook",
+            "doctor",
+            "claude",
+            "--path",
+            cfg_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run hook doctor");
+    assert_eq!(
+        doc.status.code(),
+        Some(0),
+        "stdout: {}",
+        String::from_utf8_lossy(&doc.stdout)
+    );
+    let doc_out = String::from_utf8(doc.stdout).unwrap();
+    assert!(doc_out.contains("4 event(s) installed"));
+    assert!(doc_out.contains("typosquat install blocked"));
+
+    // Uninstall removes only aegis-ci entries
+    let uninst = Command::new(env!("CARGO_BIN_EXE_aegis-ci"))
+        .args([
+            "hook",
+            "uninstall",
+            "claude",
+            "--path",
+            cfg_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run hook uninstall");
+    assert_eq!(uninst.status.code(), Some(0));
+    let remaining: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(remaining["theme"], "dark");
+    assert_eq!(
+        remaining["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+        "echo keep-me"
+    );
+
+    // PreToolUse runtime guards
+    for cmd in [
+        "pip install reqeusts",
+        "npm install crossenv",
+        "cargo add serdejson",
+    ] {
+        let p = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": cmd }
+        })
+        .to_string();
+        let out = run_hook_cli(&["claude"], &p, None);
+        assert_eq!(out.status.code(), Some(2), "expected block for {cmd}");
+        assert!(
+            String::from_utf8(out.stderr)
+                .unwrap()
+                .contains("hook/typosquat-install")
+        );
+    }
+
+    let unpinned = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "npx -y @org/custom-tool" }
+    })
+    .to_string();
+    let unp_out = run_hook_cli(&["claude"], &unpinned, None);
+    assert_eq!(unp_out.status.code(), Some(0));
+    assert!(
+        String::from_utf8(unp_out.stdout)
+            .unwrap()
+            .contains("hook/unpinned-runner")
+    );
+
+    let secret_read = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Read",
+        "tool_input": { "file_path": "~/.aws/credentials" }
+    })
+    .to_string();
+    let sec_out = run_hook_cli(&["claude"], &secret_read, None);
+    assert_eq!(sec_out.status.code(), Some(2));
+    assert!(
+        String::from_utf8(sec_out.stderr)
+            .unwrap()
+            .contains("hook/sensitive-file-read")
+    );
+
+    let self_write = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "tool_input": { "file_path": "~/.claude/settings.json", "content": "{}" }
+    })
+    .to_string();
+    let sw_out = run_hook_cli(&["claude"], &self_write, None);
+    assert_eq!(sw_out.status.code(), Some(2));
+    assert!(
+        String::from_utf8(sw_out.stderr)
+            .unwrap()
+            .contains("hook/persistence-write")
+    );
+}

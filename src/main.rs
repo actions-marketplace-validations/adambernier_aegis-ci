@@ -22,6 +22,9 @@ use aegis_ci::git_diff::{
     load_base_policy, load_policy_from_rev, resolve_diff, run_local_diff_checks,
 };
 use aegis_ci::hook::{HookAgent, HookConfig, evaluate_hook_payload};
+use aegis_ci::hook_manage::{
+    HookInstallOptions, install_hooks, render_doctor_report, run_doctor, uninstall_hooks,
+};
 use aegis_ci::init::{InitOptions, hook_snippet, render_init_summary, run_init as execute_init};
 use aegis_ci::inventory::{extract_inventory, has_inventory_files};
 use aegis_ci::policy::{
@@ -292,12 +295,30 @@ struct EventArgs {
     show_suppressed: bool,
 }
 
+#[derive(Debug, Subcommand)]
+enum HookSubcommand {
+    /// Handle Claude Code lifecycle hook JSON on stdin
+    Claude(HookRunArgs),
+    /// Handle Gemini CLI lifecycle hook JSON on stdin
+    Gemini(HookRunArgs),
+    /// Handle Cursor lifecycle hook JSON on stdin
+    Cursor(HookRunArgs),
+    /// Safely merge aegis-ci hooks into an agent's global settings JSON (with backup)
+    Install(HookInstallArgs),
+    /// Remove managed aegis-ci hooks from an agent's global settings JSON
+    Uninstall(HookUninstallArgs),
+    /// Check PATH, inspect installed hook configs, and run smoke checks
+    Doctor(HookDoctorArgs),
+}
+
 #[derive(Debug, Args)]
 struct HookArgs {
-    /// Target AI coding agent whose JSON hook protocol is read on stdin
-    #[arg(value_enum)]
-    agent: HookAgent,
+    #[command(subcommand)]
+    command: HookSubcommand,
+}
 
+#[derive(Debug, Args)]
+struct HookRunArgs {
     /// Minimum severity level that blocks tool execution or emits a warning (default: high)
     #[arg(long, value_enum)]
     fail_on: Option<Severity>,
@@ -313,6 +334,59 @@ struct HookArgs {
     /// Ignore [[suppress]] entries from --config policy file
     #[arg(long)]
     no_suppressions: bool,
+}
+
+#[derive(Debug, Args)]
+struct HookInstallArgs {
+    /// Target AI coding agent (claude|gemini|cursor)
+    #[arg(value_enum)]
+    agent: HookAgent,
+
+    /// Override target settings file path (defaults to ~/.claude/settings.json, etc.)
+    #[arg(long)]
+    path: Option<PathBuf>,
+
+    /// Print the merged JSON without modifying disk
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Configure the installed hook command with --warn-only
+    #[arg(long)]
+    warn_only: bool,
+
+    /// Configure the installed hook command with --fail-on <SEVERITY>
+    #[arg(long, value_enum)]
+    fail_on: Option<Severity>,
+
+    /// Configure the installed hook command with --config <PATH>
+    #[arg(long)]
+    config: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct HookUninstallArgs {
+    /// Target AI coding agent (claude|gemini|cursor)
+    #[arg(value_enum)]
+    agent: HookAgent,
+
+    /// Override target settings file path
+    #[arg(long)]
+    path: Option<PathBuf>,
+
+    /// Preview removal without modifying disk
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+struct HookDoctorArgs {
+    /// Optional agent to check (checks all three when omitted)
+    #[arg(value_enum)]
+    agent: Option<HookAgent>,
+
+    /// Override target settings file path (requires agent)
+    #[arg(long, requires = "agent")]
+    path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -937,6 +1011,112 @@ fn run_event(args: EventArgs) -> ExitCode {
 }
 
 fn run_hook(args: HookArgs) -> ExitCode {
+    match args.command {
+        HookSubcommand::Claude(run_args) => run_hook_agent(HookAgent::Claude, run_args),
+        HookSubcommand::Gemini(run_args) => run_hook_agent(HookAgent::Gemini, run_args),
+        HookSubcommand::Cursor(run_args) => run_hook_agent(HookAgent::Cursor, run_args),
+        HookSubcommand::Install(install_args) => run_hook_install(install_args),
+        HookSubcommand::Uninstall(uninstall_args) => run_hook_uninstall(uninstall_args),
+        HookSubcommand::Doctor(doctor_args) => run_hook_doctor(doctor_args),
+    }
+}
+
+fn run_hook_install(args: HookInstallArgs) -> ExitCode {
+    match install_hooks(&HookInstallOptions {
+        agent: args.agent,
+        path: args.path,
+        dry_run: args.dry_run,
+        warn_only: args.warn_only,
+        fail_on: args.fail_on,
+        config: args.config,
+    }) {
+        Ok(outcome) => {
+            if outcome.dry_run {
+                print!("{}", outcome.rendered_json);
+                eprintln!(
+                    "aegis-ci hook install (dry run): would update {} ({} event(s))",
+                    outcome.target_path.display(),
+                    outcome.managed_events.len()
+                );
+            } else if outcome.changed {
+                if let Some(bak) = outcome.backup_path {
+                    eprintln!(
+                        "aegis-ci hook install: backed up existing config to {}",
+                        bak.display()
+                    );
+                }
+                eprintln!(
+                    "aegis-ci hook install: installed {} event(s) for {} in {}",
+                    outcome.managed_events.len(),
+                    outcome.agent.as_str(),
+                    outcome.target_path.display()
+                );
+            } else {
+                eprintln!(
+                    "aegis-ci hook install: {} is already up to date in {}",
+                    outcome.agent.as_str(),
+                    outcome.target_path.display()
+                );
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Err(err) => {
+            eprintln!("aegis-ci error: {err}");
+            ExitCode::from(EXIT_ERROR)
+        }
+    }
+}
+
+fn run_hook_uninstall(args: HookUninstallArgs) -> ExitCode {
+    match uninstall_hooks(args.agent, args.path.as_deref(), args.dry_run) {
+        Ok(outcome) => {
+            if outcome.dry_run {
+                if outcome.changed {
+                    print!("{}", outcome.rendered_json);
+                }
+                eprintln!(
+                    "aegis-ci hook uninstall (dry run): would remove {} event(s) from {}",
+                    outcome.managed_events.len(),
+                    outcome.target_path.display()
+                );
+            } else if outcome.changed {
+                if let Some(bak) = outcome.backup_path {
+                    eprintln!(
+                        "aegis-ci hook uninstall: backed up existing config to {}",
+                        bak.display()
+                    );
+                }
+                eprintln!(
+                    "aegis-ci hook uninstall: removed managed aegis-ci hook(s) ({}) from {}",
+                    outcome.managed_events.join(", "),
+                    outcome.target_path.display()
+                );
+            } else {
+                eprintln!(
+                    "aegis-ci hook uninstall: no managed aegis-ci hook(s) found in {}",
+                    outcome.target_path.display()
+                );
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Err(err) => {
+            eprintln!("aegis-ci error: {err}");
+            ExitCode::from(EXIT_ERROR)
+        }
+    }
+}
+
+fn run_hook_doctor(args: HookDoctorArgs) -> ExitCode {
+    let report = run_doctor(args.agent, args.path.as_deref());
+    print!("{}", render_doctor_report(&report));
+    if report.ok {
+        ExitCode::from(EXIT_OK)
+    } else {
+        ExitCode::from(EXIT_FINDINGS)
+    }
+}
+
+fn run_hook_agent(agent: HookAgent, args: HookRunArgs) -> ExitCode {
     let policy = match args.config.as_deref() {
         Some(path) => match load_policy(Path::new("."), Some(path), false) {
             Ok(loaded) => loaded.map(|(_, p)| p),
@@ -963,7 +1143,7 @@ fn run_hook(args: HookArgs) -> ExitCode {
     }
 
     let config = HookConfig {
-        agent: args.agent,
+        agent,
         fail_on,
         warn_only: args.warn_only,
         policy,

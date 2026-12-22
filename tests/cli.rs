@@ -456,7 +456,7 @@ fn rules_subcommand_lists_and_filters_builtin_rules() {
     assert_eq!(json_out.status.code(), Some(0));
     let rules: Value = serde_json::from_slice(&json_out.stdout).expect("valid json");
     let arr = rules.as_array().unwrap();
-    assert_eq!(arr.len(), 2);
+    assert_eq!(arr.len(), 6);
     assert!(arr.iter().all(|r| r["category"] == "hook"));
 }
 

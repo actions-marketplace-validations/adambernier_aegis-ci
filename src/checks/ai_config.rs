@@ -1478,7 +1478,7 @@ fn scan_claude_settings(rel_path: &str, content: &str, parsed: &Value, out: &mut
     }
 }
 
-fn extract_runner_package<'a>(runner: &str, args: &[&'a str]) -> Option<&'a str> {
+pub(crate) fn extract_runner_package<'a>(runner: &str, args: &[&'a str]) -> Option<&'a str> {
     let mut iter = args.iter().copied().peekable();
     while let Some(arg) = iter.next() {
         // End of options separator (`npx -- pkg`)
@@ -1553,7 +1553,7 @@ fn extract_runner_package<'a>(runner: &str, args: &[&'a str]) -> Option<&'a str>
     None
 }
 
-fn is_pinned_package_spec(runner: &str, pkg: &str) -> bool {
+pub(crate) fn is_pinned_package_spec(runner: &str, pkg: &str) -> bool {
     let lower = pkg.to_ascii_lowercase();
     let is_remote_url = lower.starts_with("http://") || lower.starts_with("https://");
 
