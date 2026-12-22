@@ -1,9 +1,114 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value as JsonValue;
 use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::inventory::{Component, Ecosystem};
+
+/// Parse Bun's JSONC text lockfile (`bun.lock`).
+pub fn parse_bun_lock(rel_path: &str, content: &str) -> Result<Vec<Component>, String> {
+    let cleaned = crate::checks::supply_chain::strip_jsonc(content);
+    let parsed: JsonValue = serde_json::from_str(&cleaned).map_err(|e| e.to_string())?;
+    let mut components = Vec::new();
+
+    let mut prod_names: HashSet<String> = HashSet::new();
+    let mut dev_names: HashSet<String> = HashSet::new();
+    let mut optional_names: HashSet<String> = HashSet::new();
+    if let Some(workspaces) = parsed.get("workspaces").and_then(JsonValue::as_object) {
+        for ws in workspaces.values() {
+            if let Some(deps) = ws.get("dependencies").and_then(JsonValue::as_object) {
+                prod_names.extend(deps.keys().cloned());
+            }
+            if let Some(deps) = ws.get("peerDependencies").and_then(JsonValue::as_object) {
+                prod_names.extend(deps.keys().cloned());
+            }
+            if let Some(deps) = ws.get("devDependencies").and_then(JsonValue::as_object) {
+                dev_names.extend(deps.keys().cloned());
+            }
+            if let Some(deps) = ws
+                .get("optionalDependencies")
+                .and_then(JsonValue::as_object)
+            {
+                optional_names.extend(deps.keys().cloned());
+            }
+        }
+    }
+
+    let Some(packages) = parsed.get("packages").and_then(JsonValue::as_object) else {
+        return Ok(components);
+    };
+    let key_lines = index_json_keys(content);
+
+    for (pkg_key, val) in packages {
+        let Some(arr) = val.as_array() else {
+            continue;
+        };
+        let Some(spec) = arr.first().and_then(JsonValue::as_str) else {
+            continue;
+        };
+        let Some((name, version)) = spec.rsplit_once('@') else {
+            continue;
+        };
+        let name = name.trim();
+        let version = version.trim();
+        if name.is_empty() || version.is_empty() {
+            continue;
+        }
+        let ver_lower = version.to_ascii_lowercase();
+        if ver_lower.starts_with("workspace:")
+            || ver_lower.starts_with("file:")
+            || ver_lower.starts_with("link:")
+            || ver_lower.starts_with("portal:")
+            || ver_lower.starts_with("git:")
+            || ver_lower.starts_with("git+")
+            || ver_lower.starts_with("github:")
+            || ver_lower.starts_with("http:")
+            || ver_lower.starts_with("https:")
+        {
+            continue;
+        }
+
+        let in_prod = prod_names.contains(name);
+        let dev = !in_prod && dev_names.contains(name);
+        let optional = !in_prod && !dev && optional_names.contains(name);
+        let dependency_path = extract_bun_parent_path(pkg_key);
+
+        components.push(Component {
+            ecosystem: Ecosystem::Npm,
+            name: name.to_string(),
+            version: version.to_string(),
+            commit: None,
+            path: rel_path.to_string(),
+            line: key_lines.get(pkg_key).copied(),
+            dev,
+            optional,
+            dependency_path,
+        });
+    }
+
+    Ok(components)
+}
+
+fn extract_bun_parent_path(pkg_key: &str) -> Option<String> {
+    let parts: Vec<&str> = pkg_key.split('/').collect();
+    let mut pkgs = Vec::new();
+    let mut i = 0;
+    while i < parts.len() {
+        if parts[i].starts_with('@') && i + 1 < parts.len() {
+            pkgs.push(format!("{}/{}", parts[i], parts[i + 1]));
+            i += 2;
+        } else {
+            pkgs.push(parts[i].to_string());
+            i += 1;
+        }
+    }
+    if pkgs.len() <= 1 {
+        None
+    } else {
+        pkgs.pop();
+        Some(pkgs.join(" > "))
+    }
+}
 
 /// Parse npm `package-lock.json` (lockfileVersion 1, 2, and 3).
 pub fn parse_package_lock(rel_path: &str, content: &str) -> Result<Vec<Component>, String> {
@@ -484,5 +589,46 @@ lodash@^4.17.20, lodash@^4.17.21:
         assert_eq!(berry_comps.len(), 1);
         assert_eq!(berry_comps[0].name, "axios");
         assert_eq!(berry_comps[0].version, "1.6.7");
+    }
+
+    #[test]
+    fn parses_bun_lock_jsonc_with_scopes_nesting_and_dev_optional() {
+        let bun = r#"{
+  // Bun lockfile comment
+  "lockfileVersion": 1,
+  "workspaces": {
+    "": {
+      "dependencies": {
+        "express": "^4.18.2",
+      },
+      "devDependencies": {
+        "@types/node": "^20.11.5",
+      },
+      "optionalDependencies": {
+        "fsevents": "^2.3.3",
+      },
+    },
+  },
+  "packages": {
+    "express": ["express@4.18.2", "", {}, "sha512-aaa"],
+    "@types/node": ["@types/node@20.11.5", "", {}, "sha512-bbb"],
+    "fsevents": ["fsevents@2.3.3", "", {}, "sha512-ccc"],
+    "express/ms": ["ms@2.1.3", "", {}, "sha512-ddd"],
+    "@scope/a/b": ["b@1.0.0", "", {}, "sha512-eee"],
+    "local-pkg": ["local-pkg@workspace:packages/local"],
+  },
+}"#;
+        let comps = parse_bun_lock("bun.lock", bun).expect("bun ok");
+        assert_eq!(comps.len(), 5, "comps: {comps:?}");
+        let express = comps.iter().find(|c| c.name == "express").unwrap();
+        assert!(!express.dev && !express.optional);
+        let types_node = comps.iter().find(|c| c.name == "@types/node").unwrap();
+        assert!(types_node.dev);
+        let fsevents = comps.iter().find(|c| c.name == "fsevents").unwrap();
+        assert!(fsevents.optional);
+        let ms = comps.iter().find(|c| c.name == "ms").unwrap();
+        assert_eq!(ms.dependency_path.as_deref(), Some("express"));
+        let b = comps.iter().find(|c| c.name == "b").unwrap();
+        assert_eq!(b.dependency_path.as_deref(), Some("@scope/a"));
     }
 }

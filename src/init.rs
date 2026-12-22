@@ -546,7 +546,7 @@ pub fn render_init_summary(result: &InitResult, dry_run: bool) -> String {
     out.push_str("  2. Baseline legacy findings:  aegis-ci baseline --write\n");
     if !result.profile.ai_configs.is_empty() {
         out.push_str(
-            "  3. Local coding-agent hooks:  aegis-ci init --print-hook claude|gemini|cursor\n",
+            "  3. Local coding-agent hooks:  aegis-ci hook install claude|gemini|cursor\n",
         );
     }
     if any_skipped {

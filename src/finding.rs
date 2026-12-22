@@ -456,6 +456,11 @@ impl ScanReport {
             ));
         }
 
+        let upgrade_section = render_grouped_upgrade_commands(&self.findings);
+        if !upgrade_section.is_empty() {
+            out.push_str(&upgrade_section);
+        }
+
         out
     }
 
@@ -595,6 +600,157 @@ fn finding_to_sarif_result(finding: &Finding, suppression: Option<&SuppressedFin
     }
 
     result
+}
+
+fn render_grouped_upgrade_commands(findings: &[Finding]) -> String {
+    // Group by (normalized lockfile path, ecosystem) -> package -> highest recommended fixed version.
+    let mut groups: BTreeMap<(String, String), BTreeMap<String, String>> = BTreeMap::new();
+
+    for f in findings {
+        if f.check != CheckKind::Cve {
+            continue;
+        }
+        let Some(details) = f.details.as_ref() else {
+            continue;
+        };
+        let Some(eco) = details.get("ecosystem").and_then(Value::as_str) else {
+            continue;
+        };
+        if eco.eq_ignore_ascii_case("GitHub Actions") {
+            continue;
+        }
+        let Some(pkg) = details
+            .get("package")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(fixed) = details
+            .get("recommended_fixed")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+
+        let path = normalize_artifact_uri(&f.path);
+        let entry = groups
+            .entry((path, eco.to_string()))
+            .or_default()
+            .entry(pkg.to_string());
+        entry
+            .and_modify(|cur| {
+                if cmp_simple_versions(fixed, cur) == std::cmp::Ordering::Greater {
+                    *cur = fixed.to_string();
+                }
+            })
+            .or_insert_with(|| fixed.to_string());
+    }
+
+    if groups.is_empty() {
+        return String::new();
+    }
+
+    let mut out = String::from("\n#### Suggested Upgrade Commands\n");
+    for ((path, eco), pkgs) in groups {
+        let file_name = path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&path)
+            .to_ascii_lowercase();
+        let (lang, body) = if file_name == "cargo.lock" {
+            let lines: Vec<String> = pkgs
+                .iter()
+                .map(|(p, v)| format!("cargo update -p {p} --precise {v}"))
+                .collect();
+            ("bash", lines.join("\n"))
+        } else if file_name == "package-lock.json" {
+            let specs: Vec<String> = pkgs.iter().map(|(p, v)| format!("{p}@{v}")).collect();
+            ("bash", format!("npm install {}", specs.join(" ")))
+        } else if file_name == "bun.lock" {
+            let specs: Vec<String> = pkgs.iter().map(|(p, v)| format!("{p}@{v}")).collect();
+            ("bash", format!("bun add {}", specs.join(" ")))
+        } else if file_name == "pnpm-lock.yaml" {
+            let specs: Vec<String> = pkgs.iter().map(|(p, v)| format!("{p}@{v}")).collect();
+            ("bash", format!("pnpm up {}", specs.join(" ")))
+        } else if file_name == "yarn.lock" {
+            let specs: Vec<String> = pkgs.iter().map(|(p, v)| format!("{p}@{v}")).collect();
+            ("bash", format!("yarn up {}", specs.join(" ")))
+        } else if file_name == "uv.lock" {
+            let specs: Vec<String> = pkgs
+                .iter()
+                .map(|(p, v)| format!("--upgrade-package \"{p}>={v}\""))
+                .collect();
+            ("bash", format!("uv lock {}", specs.join(" ")))
+        } else if file_name == "poetry.lock" {
+            let specs: Vec<String> = pkgs.iter().map(|(p, v)| format!("\"{p}@^{v}\"")).collect();
+            ("bash", format!("poetry add {}", specs.join(" ")))
+        } else if file_name == "go.mod" || file_name == "go.sum" {
+            let specs: Vec<String> = pkgs
+                .iter()
+                .map(|(p, v)| {
+                    if v.starts_with('v') {
+                        format!("{p}@{v}")
+                    } else {
+                        format!("{p}@v{v}")
+                    }
+                })
+                .collect();
+            ("bash", format!("go get {} && go mod tidy", specs.join(" ")))
+        } else if file_name.starts_with("requirements")
+            && (file_name.ends_with(".txt") || file_name.ends_with(".in"))
+        {
+            let mut lines = vec![format!("# Pin updated versions in {path}:")];
+            for (p, v) in &pkgs {
+                lines.push(format!("{p}=={v}"));
+            }
+            ("text", lines.join("\n"))
+        } else {
+            let lines: Vec<String> = pkgs
+                .iter()
+                .map(|(p, v)| format!("{p} -> {v} ({eco})"))
+                .collect();
+            ("text", lines.join("\n"))
+        };
+
+        out.push_str(&format!("\n**`{path}`**\n```{lang}\n{body}\n```\n"));
+    }
+
+    out
+}
+
+fn cmp_simple_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    let parse_nums = |s: &str| -> Option<Vec<u64>> {
+        let core = s
+            .trim()
+            .trim_start_matches('v')
+            .split(['-', '+'])
+            .next()
+            .unwrap_or("");
+        let mut out = Vec::new();
+        for seg in core.split('.') {
+            out.push(seg.parse::<u64>().ok()?);
+        }
+        (!out.is_empty()).then_some(out)
+    };
+    match (parse_nums(a), parse_nums(b)) {
+        (Some(na), Some(nb)) => {
+            let max_len = na.len().max(nb.len());
+            for i in 0..max_len {
+                let va = na.get(i).copied().unwrap_or(0);
+                let vb = nb.get(i).copied().unwrap_or(0);
+                match va.cmp(&vb) {
+                    std::cmp::Ordering::Equal => continue,
+                    other => return other,
+                }
+            }
+            std::cmp::Ordering::Equal
+        }
+        _ => a.cmp(b),
+    }
 }
 
 fn normalize_artifact_uri(path: &str) -> String {
@@ -900,5 +1056,49 @@ mod tests {
             .find(|r| r["id"] == "unicode/tag-block")
             .unwrap();
         assert_eq!(tag_rule["properties"]["security-severity"], "9.5");
+    }
+
+    #[test]
+    fn markdown_summary_includes_grouped_deduplicated_upgrade_commands() {
+        let mk_cve = |path: &str, eco: &str, pkg: &str, fixed: &str| Finding {
+            rule_id: "cve/GHSA-1".to_string(),
+            check: CheckKind::Cve,
+            severity: Severity::High,
+            urgency: vec![],
+            title: format!("Vuln {pkg}"),
+            message: "msg".to_string(),
+            path: path.to_string(),
+            line: Some(1),
+            column: None,
+            remediation: None,
+            details: Some(json!({
+                "ecosystem": eco,
+                "package": pkg,
+                "recommended_fixed": fixed,
+            })),
+        };
+
+        let mut report = ScanReport::new(".", 4);
+        report.findings = vec![
+            mk_cve("package-lock.json", "npm", "axios", "1.7.4"),
+            mk_cve("package-lock.json", "npm", "axios", "1.7.9"),
+            mk_cve("Cargo.lock", "crates.io", "serde", "1.0.219"),
+            mk_cve("uv.lock", "PyPI", "fastapi", "0.115.6"),
+            mk_cve("go.mod", "Go", "golang.org/x/net", "0.33.0"),
+        ];
+        let md = report.render_markdown_summary("Summary");
+        assert!(md.contains("#### Suggested Upgrade Commands"));
+        assert!(md.contains("npm install axios@1.7.9"));
+        assert!(!md.contains("axios@1.7.4"));
+        assert!(md.contains("cargo update -p serde --precise 1.0.219"));
+        assert!(md.contains("uv lock --upgrade-package \"fastapi>=0.115.6\""));
+        assert!(md.contains("go get golang.org/x/net@v0.33.0 && go mod tidy"));
+
+        let empty_fix = ScanReport::new(".", 1);
+        assert!(
+            !empty_fix
+                .render_markdown_summary("Summary")
+                .contains("Suggested Upgrade Commands")
+        );
     }
 }

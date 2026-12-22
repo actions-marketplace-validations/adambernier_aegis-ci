@@ -39,6 +39,20 @@ cargo binstall aegis-ci
 
 ---
 
+## Quick Install (`aegis-ci hook install`)
+
+The safest way to enable global hooks (preserving any existing hooks and saving a `.bak` backup) is:
+
+```bash
+aegis-ci hook install claude   # or gemini | cursor
+aegis-ci hook doctor           # verify PATH, config entries, and smoke checks
+aegis-ci hook uninstall claude # cleanly remove managed aegis-ci entries
+```
+
+Pass `--dry-run`, `--warn-only`, `--fail-on critical`, or `--config ~/.config/aegis-ci/policy.toml` to customize the installed command. Manual JSON snippets are provided below for reference.
+
+---
+
 ## 1. Claude Code (`~/.claude/settings.json`)
 
 Add `aegis-ci hook claude` to your global `~/.claude/settings.json`:

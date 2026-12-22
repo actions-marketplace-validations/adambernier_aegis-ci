@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
@@ -11,6 +11,9 @@ use tokio::task::JoinSet;
 
 use crate::checks::cve::{
     encode_url_path_segment, hex_upper, is_valid_path_segment, read_json_bounded,
+};
+use crate::checks::popular_packages::{
+    POPULAR_CRATES_PACKAGES, POPULAR_NPM_PACKAGES, POPULAR_PYPI_PACKAGES,
 };
 use crate::finding::{CheckKind, Finding, Severity, Urgency};
 use crate::inventory::{Component, Ecosystem};
@@ -26,374 +29,56 @@ const DEFAULT_MAX_PACKAGES_PER_DIFF: usize = 60;
 const MAX_REGISTRY_BODY_BYTES: usize = 16 * 1024 * 1024;
 const NPM_INSTALL_HOOKS: &[&str] = &["preinstall", "install", "postinstall"];
 
-/// Curated list of widely used / frequently typosquatted npm packages.
-const POPULAR_NPM_PACKAGES: &[&str] = &[
-    "@anthropic-ai/sdk",
-    "@aws-sdk/client-s3",
-    "@babel/core",
-    "@modelcontextprotocol/sdk",
-    "@nestjs/common",
-    "@nestjs/core",
-    "@prisma/client",
-    "@reduxjs/toolkit",
-    "@sentry/node",
-    "@stripe/stripe-js",
-    "@supabase/supabase-js",
-    "@tanstack/react-query",
-    "@trpc/server",
-    "@vitejs/plugin-react",
-    "anthropic",
-    "apollo-server",
-    "argon2",
-    "astro",
-    "autoprefixer",
-    "aws-sdk",
-    "axios",
-    "babel-loader",
-    "bcrypt",
-    "bcryptjs",
-    "body-parser",
-    "bootstrap",
-    "bullmq",
-    "chalk",
-    "cheerio",
-    "chokidar",
-    "classnames",
-    "clsx",
-    "colors",
-    "commander",
-    "compression",
-    "concurrently",
-    "cookie-parser",
-    "core-js",
-    "cross-env",
-    "crypto-js",
-    "cypress",
-    "date-fns",
-    "dayjs",
-    "debug",
-    "dompurify",
-    "dotenv",
-    "drizzle-orm",
-    "esbuild",
-    "eslint",
-    "ethers",
-    "event-stream",
-    "execa",
-    "express",
-    "faker",
-    "fastify",
-    "firebase",
-    "formik",
-    "framer-motion",
-    "fs-extra",
-    "graphql",
-    "handlebars",
-    "helmet",
-    "hono",
-    "husky",
-    "i18next",
-    "immer",
-    "inquirer",
-    "ioredis",
-    "js-yaml",
-    "jsonwebtoken",
-    "knex",
-    "langchain",
-    "lint-staged",
-    "lodash",
-    "lucide-react",
-    "luxon",
-    "marked",
-    "minimist",
-    "mocha",
-    "moment",
-    "mongoose",
-    "multer",
-    "mysql2",
-    "nanoid",
-    "next",
-    "node-fetch",
-    "nodemailer",
-    "nodemon",
-    "nuxt",
-    "openai",
-    "passport",
-    "pino",
-    "playwright",
-    "postcss",
-    "prettier",
-    "prisma",
-    "puppeteer",
-    "react",
-    "react-dom",
-    "react-hook-form",
-    "react-router",
-    "react-router-dom",
-    "redis",
-    "redux",
-    "rimraf",
-    "rollup",
-    "semver",
-    "sequelize",
-    "sharp",
-    "socket.io",
-    "solid-js",
-    "sqlite3",
-    "stripe",
-    "styled-components",
-    "supertest",
-    "svelte",
-    "swagger-ui-express",
-    "tailwindcss",
-    "three",
-    "ts-node",
-    "tsup",
-    "turbo",
-    "typeorm",
-    "typescript",
-    "ua-parser-js",
-    "undici",
-    "valibot",
-    "viem",
-    "vite",
-    "vitest",
-    "webpack",
-    "winston",
-    "yargs",
-    "zustand",
-];
+#[derive(Debug, Clone)]
+struct PopularEntry {
+    raw: &'static str,
+    norm: String,
+    stripped: String,
+    scoped: bool,
+    flattened: Option<String>,
+    flattened_stripped: Option<String>,
+}
 
-/// Curated list of widely used / frequently typosquatted PyPI packages (PEP 503 normalized).
-const POPULAR_PYPI_PACKAGES: &[&str] = &[
-    "aiofiles",
-    "aiohttp",
-    "alembic",
-    "ansible",
-    "anthropic",
-    "arrow",
-    "attrs",
-    "beautifulsoup4",
-    "bcrypt",
-    "black",
-    "boto3",
-    "botocore",
-    "cattrs",
-    "celery",
-    "certifi",
-    "charset-normalizer",
-    "chromadb",
-    "click",
-    "colorama",
-    "cryptography",
-    "cython",
-    "dask",
-    "django",
-    "djangorestframework",
-    "docker",
-    "duckdb",
-    "fabric",
-    "fastapi",
-    "fastmcp",
-    "flake8",
-    "flask",
-    "google-auth",
-    "google-genai",
-    "grpcio",
-    "gunicorn",
-    "httpx",
-    "huggingface-hub",
-    "ipython",
-    "isort",
-    "jinja2",
-    "joblib",
-    "jupyter",
-    "keras",
-    "kubernetes",
-    "langchain",
-    "langchain-community",
-    "langchain-core",
-    "langchain-openai",
-    "langgraph",
-    "litellm",
-    "llama-index",
-    "loguru",
-    "matplotlib",
-    "networkx",
-    "numpy",
-    "openai",
-    "opencv-python",
-    "openpyxl",
-    "orjson",
-    "packaging",
-    "pandas",
-    "paramiko",
-    "passlib",
-    "pendulum",
-    "pillow",
-    "playwright",
-    "poetry",
-    "polars",
-    "protobuf",
-    "psutil",
-    "psycopg",
-    "psycopg2",
-    "psycopg2-binary",
-    "pyarrow",
-    "pydantic",
-    "pydantic-settings",
-    "pyjwt",
-    "pylint",
-    "pymongo",
-    "pymysql",
-    "pynacl",
-    "pyopenssl",
-    "pytest",
-    "python-dateutil",
-    "python-dotenv",
-    "python-jose",
-    "python-multipart",
-    "pyyaml",
-    "qdrant-client",
-    "redis",
-    "regex",
-    "requests",
-    "scikit-learn",
-    "scipy",
-    "scrapy",
-    "seaborn",
-    "selenium",
-    "sentry-sdk",
-    "setuptools",
-    "shapely",
-    "sqlalchemy",
-    "sqlmodel",
-    "starlette",
-    "streamlit",
-    "stripe",
-    "sympy",
-    "tabulate",
-    "tenacity",
-    "tensorflow",
-    "tiktoken",
-    "tomli",
-    "torch",
-    "torchvision",
-    "tornado",
-    "transformers",
-    "twilio",
-    "typer",
-    "typing-extensions",
-    "ujson",
-    "urllib3",
-    "uvicorn",
-    "virtualenv",
-    "websockets",
-    "werkzeug",
-    "wheel",
-    "xgboost",
-];
+struct PopularIndex {
+    exact: HashSet<String>,
+    entries: Vec<PopularEntry>,
+}
 
-/// Curated list of widely used / frequently typosquatted crates.io crates (normalized with `-`).
-const POPULAR_CRATES_PACKAGES: &[&str] = &[
-    "actix-web",
-    "aes-gcm",
-    "ahash",
-    "anyhow",
-    "argon2",
-    "async-openai",
-    "async-std",
-    "async-trait",
-    "aws-config",
-    "aws-sdk-s3",
-    "base64",
-    "bincode",
-    "bitflags",
-    "blake3",
-    "bytes",
-    "camino",
-    "chacha20poly1305",
-    "chrono",
-    "clap-derive",
-    "color-eyre",
-    "colored",
-    "config",
-    "criterion",
-    "crossbeam",
-    "crossbeam-channel",
-    "crossterm",
-    "dashmap",
-    "derive-more",
-    "diesel",
-    "dotenvy",
-    "env-logger",
-    "figment",
-    "flate2",
-    "futures",
-    "futures-util",
-    "hashbrown",
-    "hmac",
-    "hyper",
-    "hyper-util",
-    "ignore",
-    "indexmap",
-    "indicatif",
-    "insta",
-    "itertools",
-    "jsonwebtoken",
-    "lazy-static",
-    "miette",
-    "mockall",
-    "num-bigint",
-    "num-traits",
-    "once-cell",
-    "openssl",
-    "ordered-float",
-    "parking-lot",
-    "percent-encoding",
-    "petgraph",
-    "pin-project",
-    "polars",
-    "pretty-assertions",
-    "proc-macro2",
-    "proptest",
-    "prost",
-    "quote",
-    "ratatui",
-    "rayon",
-    "redis",
-    "regex",
-    "reqwest",
-    "rmp-serde",
-    "rocket",
-    "rusqlite",
-    "rustls",
-    "sea-orm",
-    "semver",
-    "serde",
-    "serde-json",
-    "serde-yaml",
-    "smallvec",
-    "sqlx",
-    "strum",
-    "tempfile",
-    "thiserror",
-    "tokio",
-    "tokio-stream",
-    "tokio-tungstenite",
-    "tokio-util",
-    "tonic",
-    "tower",
-    "tower-http",
-    "tracing",
-    "tracing-subscriber",
-    "tungstenite",
-    "walkdir",
-    "winnow",
-    "wiremock",
-    "zerocopy",
-    "zeroize",
-];
+impl PopularIndex {
+    fn build(ecosystem: Ecosystem, raw_list: &'static [&'static str]) -> Self {
+        let mut exact = HashSet::with_capacity(raw_list.len());
+        let mut entries = Vec::with_capacity(raw_list.len());
+        for &raw in raw_list {
+            let norm = normalize_package_name(ecosystem, raw).to_ascii_lowercase();
+            let scoped = norm.starts_with('@');
+            let stripped = strip_separators(&norm);
+            let (flattened, flattened_stripped) = if ecosystem == Ecosystem::Npm && scoped {
+                let flat = norm.trim_start_matches('@').replace('/', "-");
+                let flat_stripped = strip_separators(&flat);
+                (Some(flat), Some(flat_stripped))
+            } else {
+                (None, None)
+            };
+            exact.insert(norm.clone());
+            entries.push(PopularEntry {
+                raw,
+                norm,
+                stripped,
+                scoped,
+                flattened,
+                flattened_stripped,
+            });
+        }
+        Self { exact, entries }
+    }
+}
+
+static NPM_INDEX: LazyLock<PopularIndex> =
+    LazyLock::new(|| PopularIndex::build(Ecosystem::Npm, POPULAR_NPM_PACKAGES));
+static PYPI_INDEX: LazyLock<PopularIndex> =
+    LazyLock::new(|| PopularIndex::build(Ecosystem::PyPi, POPULAR_PYPI_PACKAGES));
+static CRATES_INDEX: LazyLock<PopularIndex> =
+    LazyLock::new(|| PopularIndex::build(Ecosystem::CratesIo, POPULAR_CRATES_PACKAGES));
 
 #[derive(Debug, Clone)]
 pub struct PackageAgeConfig {
@@ -467,10 +152,10 @@ enum ScriptDanger {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct TyposquatMatch {
-    target: &'static str,
-    technique: &'static str,
-    distance: usize,
+pub(crate) struct TyposquatMatch {
+    pub(crate) target: &'static str,
+    pub(crate) technique: &'static str,
+    pub(crate) distance: usize,
 }
 
 /// Offline check that inspects newly added npm, PyPI, and crates.io packages for
@@ -1554,12 +1239,12 @@ fn parse_timestamp(raw: &str) -> Option<Timestamp> {
     None
 }
 
-fn popular_packages_for(ecosystem: Ecosystem) -> &'static [&'static str] {
+fn popular_index_for(ecosystem: Ecosystem) -> Option<&'static PopularIndex> {
     match ecosystem {
-        Ecosystem::Npm => POPULAR_NPM_PACKAGES,
-        Ecosystem::PyPi => POPULAR_PYPI_PACKAGES,
-        Ecosystem::CratesIo => POPULAR_CRATES_PACKAGES,
-        Ecosystem::Go | Ecosystem::GitHubActions => &[],
+        Ecosystem::Npm => Some(&NPM_INDEX),
+        Ecosystem::PyPi => Some(&PYPI_INDEX),
+        Ecosystem::CratesIo => Some(&CRATES_INDEX),
+        Ecosystem::Go | Ecosystem::GitHubActions => None,
     }
 }
 
@@ -1569,11 +1254,8 @@ fn strip_separators(name: &str) -> String {
         .collect()
 }
 
-fn detect_typosquat(ecosystem: Ecosystem, raw_name: &str) -> Option<TyposquatMatch> {
-    let popular = popular_packages_for(ecosystem);
-    if popular.is_empty() {
-        return None;
-    }
+pub(crate) fn detect_typosquat(ecosystem: Ecosystem, raw_name: &str) -> Option<TyposquatMatch> {
+    let index = popular_index_for(ecosystem)?;
 
     let cand_norm = normalize_package_name(ecosystem, raw_name).to_ascii_lowercase();
     if cand_norm.len() < 5 {
@@ -1585,10 +1267,7 @@ fn detect_typosquat(ecosystem: Ecosystem, raw_name: &str) -> Option<TyposquatMat
     }
 
     // Exact match against any known popular package is never a typosquat.
-    if popular
-        .iter()
-        .any(|p| normalize_package_name(ecosystem, p).to_ascii_lowercase() == cand_norm)
-    {
+    if index.exact.contains(&cand_norm) {
         return None;
     }
 
@@ -1597,50 +1276,52 @@ fn detect_typosquat(ecosystem: Ecosystem, raw_name: &str) -> Option<TyposquatMat
 
     // 1. Check separator omission/swap (e.g. `crossenv` vs `cross-env`, `serdejson` vs `serde-json`)
     //    and npm scope flattening (e.g. `anthropic-ai-sdk` vs `@anthropic-ai/sdk`).
-    for &target in popular {
-        let pop_norm = normalize_package_name(ecosystem, target).to_ascii_lowercase();
-        let pop_scoped = pop_norm.starts_with('@');
-
-        if !cand_scoped && !pop_scoped {
-            let pop_stripped = strip_separators(&pop_norm);
-            if pop_stripped.len() >= 5 && cand_stripped == pop_stripped && cand_norm != pop_norm {
-                return Some(TyposquatMatch {
-                    target,
-                    technique: "separator-omission-or-swap",
-                    distance: damerau_levenshtein(&cand_norm, &pop_norm),
-                });
-            }
-        } else if ecosystem == Ecosystem::Npm && !cand_scoped && pop_scoped {
-            let flattened = pop_norm.trim_start_matches('@').replace('/', "-");
-            if flattened.len() >= 10
-                && (cand_norm == flattened || cand_stripped == strip_separators(&flattened))
+    for entry in &index.entries {
+        if !cand_scoped && !entry.scoped {
+            if entry.stripped.len() >= 5
+                && cand_stripped == entry.stripped
+                && cand_norm != entry.norm
             {
                 return Some(TyposquatMatch {
-                    target,
-                    technique: "scope-confusion",
-                    distance: damerau_levenshtein(&cand_norm, &pop_norm),
+                    target: entry.raw,
+                    technique: "separator-omission-or-swap",
+                    distance: damerau_levenshtein(&cand_norm, &entry.norm),
                 });
             }
+        } else if ecosystem == Ecosystem::Npm
+            && !cand_scoped
+            && entry.scoped
+            && let (Some(flattened), Some(flat_stripped)) = (
+                entry.flattened.as_deref(),
+                entry.flattened_stripped.as_deref(),
+            )
+            && flattened.len() >= 10
+            && (cand_norm == flattened || cand_stripped == flat_stripped)
+        {
+            return Some(TyposquatMatch {
+                target: entry.raw,
+                technique: "scope-confusion",
+                distance: damerau_levenshtein(&cand_norm, &entry.norm),
+            });
         }
     }
 
     // 2. Check Damerau-Levenshtein distance == 1 (single substitution, insertion, deletion,
     //    or adjacent transposition) for names of length >= 5.
-    for &target in popular {
-        let pop_norm = normalize_package_name(ecosystem, target).to_ascii_lowercase();
-        if pop_norm.len() < 5 {
+    for entry in &index.entries {
+        if entry.norm.len() < 5 {
             continue;
         }
         // Only compare scoped npm packages against scoped targets to avoid false positives.
-        if cand_scoped != pop_norm.starts_with('@') {
+        if cand_scoped != entry.scoped {
             continue;
         }
-        if cand_norm.len().abs_diff(pop_norm.len()) > 1 {
+        if cand_norm.len().abs_diff(entry.norm.len()) > 1 {
             continue;
         }
-        if damerau_levenshtein(&cand_norm, &pop_norm) == 1 {
+        if damerau_levenshtein(&cand_norm, &entry.norm) == 1 {
             return Some(TyposquatMatch {
-                target,
+                target: entry.raw,
                 technique: "single-edit-or-transposition",
                 distance: 1,
             });
@@ -1963,6 +1644,31 @@ mod tests {
                 detect_typosquat(Ecosystem::CratesIo, pkg).is_none(),
                 "crates.io popular package {pkg} should not self-flag"
             );
+        }
+    }
+
+    #[test]
+    fn popular_lists_are_large_and_unique_after_normalization() {
+        for (eco, list) in [
+            (Ecosystem::Npm, POPULAR_NPM_PACKAGES),
+            (Ecosystem::PyPi, POPULAR_PYPI_PACKAGES),
+            (Ecosystem::CratesIo, POPULAR_CRATES_PACKAGES),
+        ] {
+            assert!(
+                list.len() >= 400,
+                "expected >= 400 packages for {:?}, got {}",
+                eco,
+                list.len()
+            );
+            let mut seen = HashSet::new();
+            for &pkg in list {
+                let norm = normalize_package_name(eco, pkg).to_ascii_lowercase();
+                assert!(
+                    seen.insert(norm.clone()),
+                    "duplicate normalized package {norm:?} (raw {pkg:?}) in {:?}",
+                    eco
+                );
+            }
         }
     }
 
