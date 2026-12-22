@@ -1255,16 +1255,15 @@ fn has_top_level_comparison(s: &str) -> bool {
                 }
                 depth -= 1;
             }
-            _ if depth == 0 => {
-                if bytes[i..].starts_with(b"==")
+            _ if depth == 0
+                && (bytes[i..].starts_with(b"==")
                     || bytes[i..].starts_with(b"!=")
                     || bytes[i..].starts_with(b"<=")
                     || bytes[i..].starts_with(b">=")
                     || b == b'<'
-                    || b == b'>'
-                {
-                    return true;
-                }
+                    || b == b'>') =>
+            {
+                return true;
             }
             _ => {}
         }
@@ -1337,7 +1336,7 @@ fn is_safe_github_expr(expr: &str) -> bool {
             .last()
             .is_some_and(|last| is_safe_github_expr(last));
     }
-    if is_single_quoted_literal(s)
+    is_single_quoted_literal(s)
         || s.eq_ignore_ascii_case("true")
         || s.eq_ignore_ascii_case("false")
         || s.eq_ignore_ascii_case("null")
@@ -1345,10 +1344,6 @@ fn is_safe_github_expr(expr: &str) -> bool {
         || s.starts_with('!')
         || has_top_level_comparison(s)
         || is_safe_builtin_call(s)
-    {
-        return true;
-    }
-    false
 }
 
 #[allow(clippy::too_many_arguments)]

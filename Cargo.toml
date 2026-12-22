@@ -6,7 +6,6 @@ rust-version = "1.85"
 license = "MIT"
 description = "Fast single-binary Rust security scanner defending open-source repositories against AI-era threats and 1-day CVEs"
 readme = "README.md"
-homepage = "https://github.com/adambernier/aegis-ci"
 repository = "https://github.com/adambernier/aegis-ci"
 keywords = ["security", "ci", "cve", "ai", "sarif"]
 categories = ["command-line-utilities", "development-tools"]
