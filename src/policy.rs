@@ -157,7 +157,7 @@ pub const BUILTIN_RULES: &[RuleMeta] = &[
         category: "actions",
         default_severity: "critical",
         mode: "offline",
-        description: "Untrusted ${{ github.event.* }} / head_ref interpolated inside run: or github-script",
+        description: "Untrusted ${{ github.event.* }} / head_ref / composite ${{ inputs.* }} interpolated inside run: or github-script",
     },
     RuleMeta {
         id: "actions/pull-request-target-checkout",
@@ -165,6 +165,27 @@ pub const BUILTIN_RULES: &[RuleMeta] = &[
         default_severity: "critical",
         mode: "offline",
         description: "pull_request_target workflow checks out untrusted PR head (Pwn Request)",
+    },
+    RuleMeta {
+        id: "actions/workflow-run-pwn-request",
+        category: "actions",
+        default_severity: "critical",
+        mode: "offline",
+        description: "workflow_run checks out triggering PR head or downloads/executes untrusted artifacts in a privileged job",
+    },
+    RuleMeta {
+        id: "actions/issue-comment-pr-checkout",
+        category: "actions",
+        default_severity: "critical",
+        mode: "offline",
+        description: "Ungated issue_comment workflow checks out untrusted PR head without author_association/actor guard",
+    },
+    RuleMeta {
+        id: "actions/unsafe-ai-agent-trigger",
+        category: "actions",
+        default_severity: "critical",
+        mode: "offline",
+        description: "AI coding-agent GitHub Action runs on untrusted trigger with write permissions or permission-bypass flags",
     },
     RuleMeta {
         id: "actions/dangerous-permissions",
@@ -465,6 +486,8 @@ impl Default for Policy {
 #[serde(deny_unknown_fields)]
 pub struct ScanPolicy {
     pub fail_on: Option<Severity>,
+    pub dev_dependency_max_severity: Option<Severity>,
+    pub optional_dependency_max_severity: Option<Severity>,
     pub recent_days: Option<u64>,
     pub recent_promotion: Option<RecentPromotion>,
     pub epss_threshold: Option<f64>,
@@ -733,6 +756,57 @@ impl Policy {
                 match override_val.to_severity() {
                     None => continue,
                     Some(sev) => finding.severity = sev,
+                }
+            }
+
+            // Cap severity for dev/optional CVE dependencies unless actively exploited (KEV) or MALWARE.
+            if finding.check == CheckKind::Cve
+                && !finding.urgency.contains(&Urgency::Malware)
+                && !finding.urgency.contains(&Urgency::Kev)
+            {
+                let is_dev = finding
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("dev"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let is_optional = finding
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("optional"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+
+                let cap_opt: Option<(Severity, &'static str)> = match (
+                    is_dev
+                        .then_some(self.scan.dev_dependency_max_severity)
+                        .flatten(),
+                    is_optional
+                        .then_some(self.scan.optional_dependency_max_severity)
+                        .flatten(),
+                ) {
+                    (Some(d), Some(o)) => {
+                        if d <= o {
+                            Some((d, "dev_dependency_max_severity"))
+                        } else {
+                            Some((o, "optional_dependency_max_severity"))
+                        }
+                    }
+                    (Some(d), None) => Some((d, "dev_dependency_max_severity")),
+                    (None, Some(o)) => Some((o, "optional_dependency_max_severity")),
+                    (None, None) => None,
+                };
+
+                if let Some((cap, setting)) = cap_opt
+                    && finding.severity > cap
+                {
+                    finding.severity = cap;
+                    finding
+                        .message
+                        .push_str(&format!(" [Capped to {} by {setting}]", cap.label()));
+                    if let Some(obj) = finding.details.as_mut().and_then(Value::as_object_mut) {
+                        obj.insert("severity_capped_by".to_string(), Value::from(setting));
+                    }
                 }
             }
 
@@ -1488,5 +1562,73 @@ reason = "Confirmed false positive after manual audit"
         assert!(toml.contains("ecosystem = \"npm\""));
         assert!(!toml.contains("path = \"package-lock.json\""));
         assert!(toml.contains("path = \"pnpm-lock.yaml\""));
+    }
+
+    #[test]
+    fn dev_and_optional_dependency_caps_exempt_malware_and_kev() {
+        let raw = r#"
+version = 1
+
+[scan]
+dev_dependency_max_severity = "medium"
+optional_dependency_max_severity = "low"
+"#;
+        let policy = Policy::from_str(raw, Path::new(".aegis.toml")).unwrap();
+
+        let mk_scoped_cve =
+            |id: &str, sev: Severity, urgency: Vec<Urgency>, dev: bool, opt: bool| Finding {
+                rule_id: format!("cve/{id}"),
+                check: CheckKind::Cve,
+                severity: sev,
+                urgency,
+                title: format!("Vuln {id}"),
+                message: "msg".to_string(),
+                path: "package-lock.json".to_string(),
+                line: Some(1),
+                column: None,
+                remediation: None,
+                details: Some(json!({
+                    "id": id,
+                    "package": "pkg",
+                    "ecosystem": "npm",
+                    "dev": dev,
+                    "optional": opt,
+                })),
+            };
+
+        let findings = vec![
+            mk_scoped_cve("CVE-1", Severity::High, vec![], true, false),
+            mk_scoped_cve("CVE-2", Severity::High, vec![], false, true),
+            mk_scoped_cve("CVE-3", Severity::Critical, vec![], false, false),
+            mk_scoped_cve(
+                "MAL-1",
+                Severity::Critical,
+                vec![Urgency::Malware],
+                true,
+                false,
+            ),
+            mk_scoped_cve(
+                "CVE-KEV",
+                Severity::Critical,
+                vec![Urgency::Kev],
+                true,
+                true,
+            ),
+        ];
+
+        let outcome = policy.apply_with_date(findings, date(2026, 12, 21), true);
+        let sev_of = |rule: &str| {
+            outcome
+                .active
+                .iter()
+                .find(|f| f.rule_id == rule)
+                .unwrap()
+                .severity
+        };
+        assert_eq!(sev_of("cve/CVE-1"), Severity::Medium);
+        assert_eq!(sev_of("cve/CVE-2"), Severity::Low);
+        assert_eq!(sev_of("cve/CVE-3"), Severity::Critical);
+        assert_eq!(sev_of("cve/MAL-1"), Severity::Critical);
+        assert_eq!(sev_of("cve/CVE-KEV"), Severity::Critical);
     }
 }

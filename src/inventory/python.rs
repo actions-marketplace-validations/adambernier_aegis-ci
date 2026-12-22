@@ -5,17 +5,16 @@ use serde::Deserialize;
 use crate::inventory::{Component, Ecosystem};
 
 /// Returns true if `rel_path` looks like a Python requirements file
-/// (e.g., `requirements.txt`, `requirements-dev.txt`, `requirements/prod.txt`).
+/// (e.g., `requirements.txt`, `requirements-dev.txt`, `requirements/prod.txt`, `requirements.in`).
 pub fn is_requirements_path(rel_path: &str) -> bool {
     let lower = rel_path.to_ascii_lowercase();
     let file_name = lower.rsplit('/').next().unwrap_or(&lower);
-    if file_name == "requirements.txt"
-        || (file_name.starts_with("requirements") && file_name.ends_with(".txt"))
-    {
+    let is_req_ext = file_name.ends_with(".txt") || file_name.ends_with(".in");
+    if is_req_ext && file_name.starts_with("requirements") {
         return true;
     }
     (lower.starts_with("requirements/") || lower.contains("/requirements/"))
-        && lower.ends_with(".txt")
+        && (lower.ends_with(".txt") || lower.ends_with(".in"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -294,5 +293,10 @@ source = { registry = "https://pypi.org/simple" }
         assert_eq!(req_comps[0].version, "1.2.3");
         assert_eq!(req_comps[1].name, "bar");
         assert_eq!(req_comps[1].version, "2.0.0");
+
+        assert!(is_requirements_path("requirements.in"));
+        assert!(is_requirements_path("requirements-dev.in"));
+        assert!(is_requirements_path("requirements/prod.in"));
+        assert!(!is_requirements_path("setup.in"));
     }
 }

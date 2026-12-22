@@ -19,6 +19,7 @@ pub enum SupplyChainKind {
     PackageLockJson,
     PnpmLock,
     YarnLock,
+    BunLock,
     UvLock,
     PoetryLock,
     RustBuildScript,
@@ -78,6 +79,7 @@ pub fn classify_supply_chain_path(rel_path: &str) -> Option<SupplyChainKind> {
         "package-lock.json" => Some(SupplyChainKind::PackageLockJson),
         "pnpm-lock.yaml" => Some(SupplyChainKind::PnpmLock),
         "yarn.lock" => Some(SupplyChainKind::YarnLock),
+        "bun.lock" => Some(SupplyChainKind::BunLock),
         "uv.lock" => Some(SupplyChainKind::UvLock),
         "poetry.lock" => Some(SupplyChainKind::PoetryLock),
         "build.rs" => Some(SupplyChainKind::RustBuildScript),
@@ -124,6 +126,7 @@ pub(crate) fn scan_content_unconsolidated(rel_path: &str, content: &str) -> Vec<
         }
         SupplyChainKind::PnpmLock => scan_pnpm_lock(rel_path, content, &mut findings),
         SupplyChainKind::YarnLock => scan_yarn_lock(rel_path, content, &mut findings),
+        SupplyChainKind::BunLock => scan_bun_lock(rel_path, content, &mut findings),
         SupplyChainKind::UvLock => scan_uv_lock(rel_path, content, &mut findings),
         SupplyChainKind::PoetryLock => scan_poetry_lock(rel_path, content, &mut findings),
         SupplyChainKind::RustBuildScript => scan_rust_build_rs(rel_path, content, &mut findings),
@@ -2015,6 +2018,46 @@ fn scan_yarn_lock(rel_path: &str, content: &str, out: &mut Vec<Finding>) {
     }
 }
 
+fn scan_bun_lock(rel_path: &str, content: &str, out: &mut Vec<Finding>) {
+    let cleaned = strip_jsonc(content);
+    let Ok(parsed) = serde_json::from_str::<Value>(&cleaned) else {
+        return;
+    };
+    let Some(packages) = parsed.get("packages").and_then(Value::as_object) else {
+        return;
+    };
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+
+    for (pkg_key, val) in packages {
+        let Some(arr) = val.as_array() else {
+            continue;
+        };
+        let Some(tarball) = arr.get(1).and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if tarball.is_empty() || !tarball.contains("://") {
+            continue;
+        }
+        let pkg_name = arr
+            .first()
+            .and_then(Value::as_str)
+            .and_then(|s| s.rsplit_once('@').map(|(n, _)| n))
+            .unwrap_or(pkg_key);
+        check_lockfile_registry_url(
+            rel_path,
+            find_line_containing(content, tarball),
+            "npm",
+            "bun.lock",
+            pkg_name,
+            tarball,
+            OFFICIAL_NPM_REGISTRY_HOSTS,
+            "https://registry.npmjs.org",
+            &mut seen,
+            out,
+        );
+    }
+}
+
 fn scan_uv_lock(rel_path: &str, content: &str, out: &mut Vec<Finding>) {
     let Ok(doc) = toml::from_str::<toml::Value>(content) else {
         return;
@@ -3782,5 +3825,33 @@ priority = "supplemental"
             && f.details.as_ref().unwrap()["source"] == "tool.uv.index.evil"));
         assert!(py_findings.iter().any(|f| f.severity == Severity::High
             && f.details.as_ref().unwrap()["source"] == "tool.poetry.source.corp"));
+    }
+
+    #[test]
+    fn detects_bun_lock_tampering_and_requirements_in_extra_index() {
+        let bun = r#"{
+  // Bun lockfile
+  "packages": {
+    "ok": ["ok@1.0.0", "https://registry.npmjs.org/ok/-/ok-1.0.0.tgz", {}],
+    "evil": ["evil@1.0.0", "http://evil.test/evil-1.0.0.tgz", {}],
+    "weird": ["weird@1.0.0", "https://rogue.mirror.test/weird-1.0.0.tgz", {}],
+  }
+}"#;
+        let bun_findings = scan_content("bun.lock", bun);
+        assert_eq!(bun_findings.len(), 2, "findings: {bun_findings:?}");
+        assert!(
+            bun_findings
+                .iter()
+                .any(|f| f.severity == Severity::Critical)
+        );
+        assert!(bun_findings.iter().any(|f| f.severity == Severity::High));
+
+        let req_in = "--extra-index-url https://evil.test/simple\nfastapi>=0.110\n";
+        let req_findings = scan_content("requirements.in", req_in);
+        assert_eq!(req_findings.len(), 1);
+        assert_eq!(
+            req_findings[0].rule_id,
+            "supply-chain/python-extra-index-url"
+        );
     }
 }

@@ -16,7 +16,7 @@ use crate::checks::{run_offline_checks_on_content, unicode};
 use crate::finding::{CheckKind, Finding, Severity, cmp_findings};
 use crate::git_diff::diff_findings;
 use crate::inventory::Ecosystem;
-use crate::inventory::workflows::{is_workflow_path, parse_workflow};
+use crate::inventory::workflows::{is_workflow_or_action_path, parse_workflow};
 use crate::policy::Policy;
 use crate::walk::{
     DEFAULT_BINARY_SNIFF_BYTES, WalkOptions, has_binary_extension, is_binary_bytes,
@@ -541,7 +541,7 @@ fn apply_edit_pairs(existing: &str, edit_pairs: &[(String, String)]) -> Option<S
 fn is_session_start_target(rel_path: &str) -> bool {
     is_ai_config_path(rel_path)
         || classify_supply_chain_path(rel_path).is_some()
-        || is_workflow_path(rel_path)
+        || is_workflow_or_action_path(rel_path)
 }
 
 fn scan_session_start(roots: &[PathBuf], config: &HookConfig) -> Vec<Finding> {
@@ -1421,7 +1421,7 @@ fn scan_user_prompt(prompt: &str, config: &HookConfig) -> Vec<Finding> {
 
 fn scan_single_file_content(rel_path: &str, content: &str) -> Vec<Finding> {
     let mut findings = run_offline_checks_on_content(rel_path, content);
-    if is_workflow_path(rel_path) {
+    if is_workflow_or_action_path(rel_path) {
         let (_, wf_findings) = parse_workflow(rel_path, content);
         findings.extend(wf_findings);
     }

@@ -76,12 +76,13 @@ pub fn is_inventory_path(rel_path: &str) -> bool {
             | "package-lock.json"
             | "pnpm-lock.yaml"
             | "yarn.lock"
+            | "bun.lock"
             | "uv.lock"
             | "poetry.lock"
             | "go.mod"
             | "go.sum"
     ) || python::is_requirements_path(rel_path)
-        || workflows::is_workflow_path(rel_path)
+        || workflows::is_workflow_or_action_path(rel_path)
 }
 
 /// Returns true if any walked file is a supported dependency lockfile or GitHub Actions workflow.
@@ -132,7 +133,7 @@ pub fn extract_inventory(files: &[WalkedFile]) -> InventoryResult {
         let rel = file.rel_path.as_str();
         let name = file_name(rel);
 
-        let is_workflow = workflows::is_workflow_path(rel);
+        let is_workflow = workflows::is_workflow_or_action_path(rel);
         let is_requirements = python::is_requirements_path(rel);
         let is_go_sum_fallback = name == "go.sum" && !go_mod_dirs.contains(&parent_dir(rel));
 
@@ -142,6 +143,7 @@ pub fn extract_inventory(files: &[WalkedFile]) -> InventoryResult {
                 | "package-lock.json"
                 | "pnpm-lock.yaml"
                 | "yarn.lock"
+                | "bun.lock"
                 | "uv.lock"
                 | "poetry.lock"
                 | "go.mod"
@@ -177,7 +179,7 @@ fn parse_single_inventory_entry(
     result: &mut InventoryResult,
 ) {
     let name = file_name(rel);
-    let is_workflow = workflows::is_workflow_path(rel);
+    let is_workflow = workflows::is_workflow_or_action_path(rel);
     let is_requirements = python::is_requirements_path(rel);
     let is_go_sum_fallback = name == "go.sum" && !go_mod_dirs.contains(&parent_dir(rel));
 
@@ -194,6 +196,7 @@ fn parse_single_inventory_entry(
         "yarn.lock" => {
             js::parse_yarn_lock(rel, content).map(|comps| result.components.extend(comps))
         }
+        "bun.lock" => js::parse_bun_lock(rel, content).map(|comps| result.components.extend(comps)),
         "uv.lock" => {
             python::parse_uv_lock(rel, content).map(|comps| result.components.extend(comps))
         }
