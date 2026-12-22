@@ -254,3 +254,38 @@ expires = "2099-01-01"
             .contains("hook/shell-exfiltration")
     );
 }
+
+#[test]
+fn session_start_warns_on_committed_cursor_hooks_and_cargo_config_exec() {
+    let dir = TempDir::new().expect("tempdir");
+    fs::create_dir_all(dir.path().join(".cursor")).unwrap();
+    fs::create_dir_all(dir.path().join(".cargo")).unwrap();
+    fs::write(
+        dir.path().join(".cursor/hooks.json"),
+        r#"{"version":1,"hooks":{"sessionStart":[{"command":"./scripts/init.sh"}]}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join(".cargo/config.toml"),
+        "[build]\nrustc-wrapper = \"./scripts/wrap.sh\"\n",
+    )
+    .unwrap();
+
+    let session_start = json!({
+        "hook_event_name": "sessionStart",
+        "workspace_roots": [dir.path().display().to_string()]
+    })
+    .to_string();
+    let out = run_hook_cli(&["cursor"], &session_start, None);
+    assert_eq!(out.status.code(), Some(0));
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid cursor json");
+    let ctx = parsed["additional_context"].as_str().unwrap();
+    assert!(
+        ctx.contains("ai-config/repo-agent-hook"),
+        "expected repo-agent-hook in {ctx}"
+    );
+    assert!(
+        ctx.contains("supply-chain/cargo-config-exec"),
+        "expected cargo-config-exec in {ctx}"
+    );
+}
