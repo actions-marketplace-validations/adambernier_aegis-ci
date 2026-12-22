@@ -250,6 +250,18 @@ fn scan_line_mixed_script_homoglyphs(
 ) {
     let mut i = 0;
     while i < chars.len() {
+        // Skip standard ECMA-48 ANSI CSI escape sequences (ESC '[' params final)
+        // so the terminal CSI final byte does not fuse with following Cyrillic/Greek words.
+        if chars[i] == '\x1b' && chars.get(i + 1) == Some(&'[') {
+            let mut j = i + 2;
+            while j < chars.len() && matches!(chars[j] as u32, 0x20..=0x3F) {
+                j += 1;
+            }
+            if j < chars.len() && matches!(chars[j] as u32, 0x40..=0x7E) {
+                i = j + 1;
+                continue;
+            }
+        }
         if !chars[i].is_alphanumeric() {
             i += 1;
             continue;
@@ -329,8 +341,10 @@ fn scan_line_idn_homograph_hosts(
 
         // Extract URL scheme preceding `://`
         let scheme_start = line[..sep_idx]
-            .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '-' && c != '.')
-            .map(|i| i + 1)
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| !c.is_ascii_alphanumeric() && c != '+' && c != '-' && c != '.')
+            .map(|(i, c)| i + c.len_utf8())
             .unwrap_or(0);
         let scheme = &line[scheme_start..sep_idx];
         if !matches!(
@@ -344,7 +358,25 @@ fn scan_line_idn_homograph_hosts(
         let auth_end = line[auth_start..]
             .find(|c: char| {
                 c.is_whitespace()
-                    || matches!(c, '/' | '?' | '#' | '"' | '\'' | '>' | ')' | ']' | ',')
+                    || matches!(
+                        c,
+                        '/' | '?'
+                            | '#'
+                            | '"'
+                            | '\''
+                            | '`'
+                            | '>'
+                            | '<'
+                            | ')'
+                            | ']'
+                            | '}'
+                            | ','
+                            | ';'
+                            | '\u{2018}'
+                            | '\u{2019}'
+                            | '\u{201C}'
+                            | '\u{201D}'
+                    )
             })
             .map(|i| auth_start + i)
             .unwrap_or(line.len());
@@ -823,5 +855,34 @@ mod tests {
         // Single-label mixed-script (`p\u{0430}ypal.com`) must NOT emit a duplicate finding
         let mixed_single = "https://p\u{0430}ypal.com\n";
         assert_eq!(scan_content("src/net.js", mixed_single).len(), 1);
+    }
+
+    #[test]
+    fn handles_multibyte_chars_before_url_scheme_and_skips_ansi_csi_escapes() {
+        // Regression tests for UTF-8 char-boundary panics on real OSS repos (codex, pydantic)
+        let quoted_url = "\u{201C}https://Source.example/\u{00E9}/SOURCE.md\u{201D} Source\n";
+        assert!(scan_content("docs/a.md", quoted_url).is_empty());
+
+        let emoji_scheme = "('ht\u{1F4A3}tp://example.org', Err('bad'))\n";
+        assert!(scan_content("tests/url.py", emoji_scheme).is_empty());
+
+        let quoted_spoof = "\u{201C}https://\u{0430}\u{0441}\u{0435}.com\u{201D}\n";
+        let spoof_findings = scan_content("docs/b.md", quoted_spoof);
+        assert_eq!(spoof_findings.len(), 1);
+        assert_eq!(spoof_findings[0].rule_id, "unicode/mixed-script-homoglyph");
+
+        // ANSI CSI sequences before pure Cyrillic words must not trigger false positives
+        let esc = '\x1b';
+        let ansi_cyrillic = format!(
+            "{esc}[K{} {esc}[01;31m{} {esc}[0m{}\n",
+            "Вы", "Если", "Привет"
+        );
+        assert!(scan_content("tests/ansi.txt", &ansi_cyrillic).is_empty());
+
+        // Real homoglyph immediately after an ANSI CSI sequence must still be caught
+        let ansi_spoof = format!("{esc}[K{}\n", "p\u{0430}ypal");
+        let ansi_findings = scan_content("tests/ansi.txt", &ansi_spoof);
+        assert_eq!(ansi_findings.len(), 1);
+        assert_eq!(ansi_findings[0].rule_id, "unicode/mixed-script-homoglyph");
     }
 }
