@@ -65,18 +65,18 @@ See [SECURITY.md](./SECURITY.md) for our vulnerability reporting policy and scop
 | Check | Mode | What It Catches |
 | --- | --- | --- |
 | **Hidden Unicode & Steganography** | Offline | BiDi overrides (`High`), mixed-script Cyrillic/Greek homoglyphs (`High`), suspicious zero-width/format chars (`Medium`), variation-selector stego (`Critical`), and decoded Unicode Tag-block ASCII payloads (`Critical`). |
-| **AI Agent Config & MCP Hygiene** | Offline | Instruction overrides (`Critical`), hidden HTML-comment directives (`Critical`), zero-click Markdown/HTML image data exfiltration (`Critical`), piped/base64 shell & credential exfiltration (`Critical`), risky Claude permission bypasses (`High`), and unsafe MCP definitions (raw shell wrappers, unpinned `npx`/`uvx`/`pnpx`/`bunx`/`pipx` runners, overly broad `/` / `~` / `~/.ssh` mounts, insecure/tunnel URLs, hardcoded secrets) across `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `SKILL.md`, `.cursor/`, `.windsurf/`, `.clinerules`, `.claude/`, `.codex/`, `.gemini/`, `.github/agents/`, and `.mcp.json`. |
+| **AI Agent Config & MCP Hygiene** | Offline | Instruction overrides (`Critical`), hidden HTML-comment directives (`Critical`), zero-click Markdown/HTML image data exfiltration (`Critical`), piped/base64 shell & credential exfiltration (`Critical`), repo-committed agent lifecycle hooks (`.claude/settings.json`, `.gemini/settings.json`, `.cursor/hooks.json`, `High`/`Critical`), unsafe Claude/Gemini/Codex permission or sandbox bypasses (`High`), and unsafe MCP definitions (raw shell wrappers, unpinned `npx`/`uvx`/`pnpx`/`bunx`/`pipx` runners, overly broad `/` / `~` / `~/.ssh` mounts, insecure/tunnel URLs, hardcoded secrets) across `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `SKILL.md`, `opencode.json`, `.cursor/`, `.windsurf/`, `.clinerules`, `.cline/`, `.roo/`, `.opencode/`, `.claude/`, `.claude-plugin/`, `.codex/`, `.gemini/`, `.github/agents/`, and `.mcp.json`. |
 | **PR & Issue Metadata Guard (`event`)** | Offline | Prompt-injection overrides, hidden HTML/Markdown review-hijack comments, zero-click Markdown image exfiltration, credential/base64 exfiltration, and hidden Unicode payloads across GitHub PR titles/bodies/branch names, issues, reviews, comments, discussions, or `--stdin`. |
 | **GitHub Actions Workflow Security** | Offline | Script injection (`${{ github.event.* }}` / `${{ github.head_ref }}` in `run:` or `actions/github-script`, `Critical`), `pull_request_target` PR-head checkouts ("Pwn Request", `Critical`), `permissions: write-all` or high-risk write scopes on untrusted triggers (`High`), and unpinned action refs (`Medium`/`High`). |
-| **Supply-Chain & Registry Guard** | Offline + Diff-Only Online | Risky install/build hooks in `package.json`, Rust `build.rs`, and Python `setup.py`; `.vscode/tasks.json` (`"runOn": "folderOpen"`) and `.devcontainer/devcontainer.json` payloads; `Dockerfile`/`Containerfile` security (`RUN curl \| sh`, plaintext `ADD http://`, unpinned `:latest`/untagged `FROM`, hardcoded `ENV`/`ARG` secrets); lockfile tampering (`--extra-index-url` in `requirements*.txt`, unexpected/HTTP hosts in `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `uv.lock`, and `poetry.lock`, insecure `http://`/`git://` sources in `Cargo.toml`/`Cargo.lock`); offline typosquatting detection against popular npm/PyPI/crates.io packages (`High`); plus diff-only registry metadata checks for brand-new packages (`< 14 days`, `Medium`), freshly published versions (`< 48 hours` cooldown, `Medium`), npm `0.0.1-security` takedown stubs (`Critical`/`MALWARE`), yanked PyPI/crates.io releases (`Medium`/`High`/`Critical`), npm Sigstore/OIDC provenance drops (`High`), and dangerous or newly introduced npm `preinstall`/`install`/`postinstall` hooks (`Medium`/`High`/`Critical`). |
+| **Supply-Chain & Registry Guard** | Offline + Diff-Only Online | Risky install/build hooks in `package.json`, Rust `build.rs`, and Python `setup.py`; `.vscode/tasks.json` (`"runOn": "folderOpen"`), `.vscode/settings.json` binary-path/terminal-env overrides, `.cargo/config.toml` (`rustc-wrapper`, `runner`, `linker`), and `.devcontainer/devcontainer.json` payloads; `Dockerfile`/`Containerfile` security (`RUN curl \| sh`, plaintext `ADD http://`, unpinned `:latest`/untagged `FROM`, hardcoded `ENV`/`ARG` secrets); registry & lockfile tampering (`.npmrc`, `pyproject.toml` `tool.uv.index`/`tool.poetry.source`, `--extra-index-url` in `requirements*.txt`, unexpected/HTTP hosts in `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `uv.lock`, and `poetry.lock`, insecure `http://`/`git://` sources in `Cargo.toml`/`Cargo.lock`); offline typosquatting detection against 400+ popular npm/PyPI/crates.io packages (`High`); plus diff-only registry metadata checks for brand-new packages (`< 14 days`, `Medium`), freshly published versions (`< 48 hours` cooldown, `Medium`), npm `0.0.1-security` takedown stubs (`Critical`/`MALWARE`), yanked PyPI/crates.io releases (`Medium`/`High`/`Critical`), npm Sigstore/OIDC provenance drops (`High`), and dangerous or newly introduced npm `preinstall`/`install`/`postinstall` hooks (`Medium`/`High`/`Critical`). |
 | **Recent & Exploited CVE / Malware Audit** | Online (skippable via `--offline`) | Known vulnerabilities and active supply-chain malware across Rust, JS/TS, Python, Go, and GitHub Actions workflows via OSV (`querybatch` + `/v1/vulns/{id}` hydration), elevating OpenSSF Malicious Packages (`MAL-*` -> **`MALWARE`**, `Critical`), **CISA KEV** (`KEV`, `Critical`), and **FIRST EPSS** (`EPSS`, `High+` at `>= 50%` probability); tagging fresh disclosures as **`RECENT`** (promoting unscored recent advisories to `High` by default while preserving explicitly scored `Low`/`Medium` severities, configurable via `recent_promotion`); surfacing lockfile scope (`dev`/`optional`) and nested parent paths, inline severity-elevation reasons, and earliest fixed versions. |
 
 ### Supported Ecosystems & Configs
-- **Rust:** `Cargo.toml`, `Cargo.lock`, `build.rs`
-- **JavaScript / TypeScript:** `package.json`, `package-lock.json` (v1–v3), `pnpm-lock.yaml` (v6 & v9), `yarn.lock` (v1 & Berry v2+)
-- **Python:** `uv.lock`, `poetry.lock`, `requirements*.txt`, `setup.py`
+- **Rust:** `Cargo.toml`, `Cargo.lock`, `.cargo/config.toml`, `build.rs`
+- **JavaScript / TypeScript:** `package.json`, `package-lock.json` (v1–v3), `pnpm-lock.yaml` (v6 & v9), `yarn.lock` (v1 & Berry v2+), `.npmrc`
+- **Python:** `pyproject.toml`, `uv.lock`, `poetry.lock`, `requirements*.txt`, `setup.py`
 - **Go:** `go.mod` (primary, including `replace` directives; `go.sum` fallback when no sibling `go.mod` is present)
-- **IDE / Containers:** `.vscode/tasks.json`, `.devcontainer/devcontainer.json` (JSONC supported), `Dockerfile*` / `Containerfile*`
+- **IDE / Containers:** `.vscode/tasks.json`, `.vscode/settings.json`, `.devcontainer/devcontainer.json` (JSONC supported), `Dockerfile*` / `Containerfile*`
 - **GitHub Actions:** `.github/workflows/*.{yml,yaml}` (OSV lookup + script injection, `pull_request_target` checkouts, dangerous permissions, and unpinned mutable tag `Medium` / floating branch `High` warnings)
 
 ---
@@ -125,7 +125,7 @@ Add `aegis-ci` to `.pre-commit-config.yaml` to block newly staged Unicode stegan
 ```yaml
 repos:
   - repo: https://github.com/adambernier/aegis-ci
-    rev: v0.8.3
+    rev: v0.9.0
     hooks:
       - id: aegis-ci-diff # Fast offline staged diff (use aegis-ci-diff-online for OSV/KEV/EPSS)
 ```
@@ -164,7 +164,10 @@ aegis-ci init --print-hook claude|gemini|cursor
 aegis-ci event --event-json "$GITHUB_EVENT_PATH" --event-name pull_request
 echo "PR body text" | aegis-ci event --stdin --label "pr#42/body"
 
-# Run as a local AI coding agent lifecycle hook (Claude Code, Gemini CLI, Cursor)
+# Install, manage, and verify local AI coding agent hooks (Claude Code, Gemini CLI, Cursor)
+aegis-ci hook install claude|gemini|cursor [--dry-run] [--warn-only] [--fail-on high]
+aegis-ci hook uninstall claude|gemini|cursor
+aegis-ci hook doctor [claude|gemini|cursor]
 aegis-ci hook claude [--fail-on high] [--warn-only] [--config ~/.config/aegis-ci/policy.toml]
 
 # Inspect all built-in rules, severities, and modes (offline/online)
@@ -176,7 +179,7 @@ aegis-ci baseline [PATH] [--expires-days 90] [--offline] [--write]
 
 ### AI Coding Agent Hooks (Claude Code, Gemini CLI & Cursor)
 
-Defend your local coding agent **before** CI runs—blocking poisoned `AGENTS.md` / `.mcp.json` reads, hidden Unicode stego, piped shell exfiltration (`curl | sh`), and prompt-injected MCP/web tool responses via a single zero-dependency command (`aegis-ci hook claude|gemini|cursor`). Hook mode is 100% offline and intentionally ignores repo-local `.aegis.toml` so cloned repos cannot disable your global hooks.
+Defend your local coding agent **before** CI runs—blocking poisoned `AGENTS.md` / `.mcp.json` reads, hidden Unicode stego, piped shell exfiltration (`curl | sh`), typosquatted package installs (`npm`/`pip`/`uv`/`poetry`/`cargo`), sensitive host credential reads (`~/.ssh`, `~/.aws`, `~/.npmrc`), global hook/shell/git-hook persistence writes, and prompt-injected MCP/web tool responses via a single zero-dependency command (`aegis-ci hook install claude|gemini|cursor`). Hook mode is 100% offline and intentionally ignores repo-local `.aegis.toml` so cloned repos cannot disable your global hooks.
 
 See **[docs/AGENT_HOOKS.md](./docs/AGENT_HOOKS.md)** for copy-paste global configs for `~/.claude/settings.json`, `~/.gemini/settings.json`, and `~/.cursor/hooks.json`.
 
@@ -250,7 +253,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0 # Recommended so PR diff mode has full merge-base history
-      - uses: adambernier/aegis-ci@v0.8.3
+      - uses: adambernier/aegis-ci@v0.9.0
         with:
           # Skip SARIF upload on public fork PRs where security-events: write is unavailable
           upload-sarif: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
@@ -274,7 +277,7 @@ jobs:
   guard-metadata:
     runs-on: ubuntu-latest
     steps:
-      - uses: adambernier/aegis-ci@v0.8.3
+      - uses: adambernier/aegis-ci@v0.9.0
         with:
           upload-sarif: false
 ```
